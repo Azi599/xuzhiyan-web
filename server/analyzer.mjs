@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { getKnowledgeIndex } from './kb_index.mjs';
+import { normalizeLlmConfig, callOfficialTerminal, callCustomLlm } from './llm_client.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, '..');
@@ -70,6 +71,7 @@ async function searchRealGraph(query, topK = 6) {
 
 const listeners = new Map(); // jobId -> Set<fn>
 const runningJobs = new Set();
+const jobLlmConfigs = new Map(); // jobId -> 规范化内存态 LLM 配置（任务结束立即清除，绝不写入磁盘报告）
 
 function reportFile(id) {
   const safe = String(id || '').replace(/[^a-zA-Z0-9_-]/g, '');
@@ -161,44 +163,37 @@ function extractJson(text) {
   return null;
 }
 
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
 async function callAstra(systemPrompt, userPrompt, opts = {}) {
-  const apiKey = resolveApiKey();
-  const endpoint = resolveLlmEndpoint();
-  const model = resolveLlmModel();
-  if (!apiKey || !endpoint) throw new Error('未配置大模型接口或密钥（请设置 XZY_LLM_ENDPOINT 与 XZY_LLM_API_KEY，或 OPENAI_API_KEY）');
-  const ctrl = new AbortController();
-  const timeout = setTimeout(() => ctrl.abort(), opts.timeoutMs || 180000);
-  try {
-    const body = {
-      model,
-      stream: false,
-      max_tokens: opts.maxTokens || 4096,
-      messages: [
+  const cfg = opts.llmConfig || normalizeLlmConfig(null, true);
+  if (cfg.provider === 'custom') {
+    const useCfg = { ...cfg };
+    if (!useCfg.apiKey) useCfg.apiKey = resolveApiKey();
+    if (!useCfg.endpoint) useCfg.endpoint = resolveLlmEndpoint();
+    if (!useCfg.reasoningEffort && opts.effort) useCfg.reasoningEffort = opts.effort;
+    return await callCustomLlm(
+      [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt }
-      ]
-    };
-    if (opts.effort) body.reasoning_effort = opts.effort;
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`
-      },
-      body: JSON.stringify(body),
-      signal: ctrl.signal
-    });
-    if (!res.ok) {
-      const txt = await res.text().catch(() => '');
-      throw new Error(`模型服务 HTTP ${res.status}: ${txt.slice(0, 200)}`);
-    }
-    const json = await res.json();
-    const content = json?.choices?.[0]?.message?.content;
-    if (!content) throw new Error('模型未返回有效文本内容');
-    return content;
-  } finally {
-    clearTimeout(timeout);
+      ],
+      useCfg,
+      { timeoutMs: opts.timeoutMs || 180000, defaultMaxTokens: opts.maxTokens || 4096 }
+    );
   }
+
+  // 默认走许知言官方服务器桌面接口（相邻阶段温和节流）
+  const res = await callOfficialTerminal({
+    query: `${systemPrompt}\n\n${userPrompt}`,
+    history: [],
+    sessionSummary: '',
+    timeoutMs: opts.timeoutMs || 105000
+  });
+  const reply = String(res?.reply || '').trim();
+  if (!reply) throw new Error('许知言官方服务未返回有效内容');
+  return reply;
 }
 
 function makeInitialStages() {
@@ -247,13 +242,17 @@ async function runPipeline(jobId) {
     saveJob(job);
     const kb = await getKnowledgeIndex();
     const isDeep = job.depth === 'deep';
+    const llmConfig = jobLlmConfigs.get(jobId) || normalizeLlmConfig(null, true);
+    const throttleOfficial = async () => {
+      if (llmConfig.provider === 'official') await sleep(1500);
+    };
 
     // Stage 1: 客观事实与关系破口拆解
     updateStage(job, 'breakdown', 'running', '正在分离客观事实、原约定与情绪，识别关系破口…', 10);
     const s1Raw = await callAstra(
       '你是许知言关系分析引擎。严格基于用户提供的客观材料工作，禁止脑补未发生的剧情，禁止使用「纺锤」或「SPINDLE」字样。只输出合法 JSON 对象。',
       `请把下面的关系上下文拆解为清晰的客观事实与具体关系破口。注意：一个明显的破口往往不是一时的偶然，而是长期积累隐患的显露。\n\n【上下文】\n${job.context}\n\n【重点问题】\n${(job.focusQuestions || []).join('\n') || '请全面排查关系中积累的破口与隐患'}\n\n请严格返回如下 JSON：\n{\n  "title": "简短标题(<=18字)",\n  "facts": ["已陈述的客观事实"],\n  "agreements": ["原有约定或隐含期待"],\n  "breaches": [\n    {\n      "id": "B1",\n      "title": "破口名称(<=16字)",\n      "domain": "与自己|与亲族|与友人|与合作者|与社会|与自然|与其它",\n      "symptom": "表面看到的现象",\n      "searchQuery": "用于检索公理库的短主题词(<=20字)",\n      "followUpHint": "长期可能积累的隐患方向"\n    }\n  ]\n}\n${isDeep ? '请识别 4 到 6 个核心破口。' : '请聚焦识别 2 到 3 个最核心的破口。'}`,
-      { effort: isDeep ? 'medium' : 'low', maxTokens: 3200 }
+      { effort: isDeep ? 'medium' : 'low', maxTokens: 3200, llmConfig }
     );
     const s1 = extractJson(s1Raw) || {};
     job.title = sanitizeOut(s1.title || job.context.slice(0, 16) || '关系脉络分析');
@@ -332,10 +331,11 @@ async function runPipeline(jobId) {
           ? `围绕关系破口「${b.title}」（领域：${b.domain}，现象：${b.symptom}），结合以下公理库与公开命题依据，剖析它背后的深层原因与长期隐患。严格依据事实，不要臆测。\n\n【客观上下文】\n${job.context}\n\n【命中公开依据】\n${refsText || '基础起点 W（选择去爱）'}\n\n返回 JSON：\n{\n  "rootCause": "这个破口触及的核心判断偏差(<=120字)",\n  "longTermPattern": "它可能是如何长期积累成隐患的(<=140字)",\n  "turningQuestion": "若要厘清此事，最需要确认的1个关键问题(<=60字)",\n  "deeperQuery": "如需再往公理底层深挖，应检索的短词(<=16字)"\n}`
           : `继续对破口「${b.title}」做第二轮底层追因。上一轮判断：${prevAnalysis}\n新增检索依据：\n${refsText}\n请修正或深化 rootCause、longTermPattern 和 turningQuestion，严格返回相同结构的 JSON。`;
 
+        await throttleOfficial();
         const tRaw = await callAstra(
           '你是许知言的深层因果剖析助手。区分「对方相比原约定多得到了什么」与「给予者是否暗中记成欠债」。只输出合法 JSON。禁提「纺锤」「SPINDLE」。',
           prompt,
-          { effort: 'low', maxTokens: 1600 }
+          { effort: 'low', maxTokens: 1600, llmConfig }
         );
         const tj = extractJson(tRaw) || {};
         b.rootCause = sanitizeOut(tj.rootCause || b.rootCause);
@@ -370,10 +370,11 @@ async function runPipeline(jobId) {
       `- ${b.id} ${b.title}（${b.domain}）：现象=${b.symptom}；根因=${b.rootCause}；隐患=${b.longTermPattern}；关键追问=${b.turningQuestion}；依据=${b.axioms.map(a => a.title).join(' / ')}`
     ).join('\n');
 
+    await throttleOfficial();
     const s3Raw = await callAstra(
       '你是许知言脉络综合专家。把多个看似分散的关系破口串联成一条清晰、温和、直击本质的演化脉络。只输出合法 JSON。禁提「纺锤」「SPINDLE」。',
       `根据以下已溯源的多个破口，归纳出共同根因与关系脉络：\n${breachDigest}\n\n返回 JSON：\n{\n  "summary": "一段话讲清核心脉络(<=140字)",\n  "sharedRoots": ["跨破口共有的深层隐患或混淆"],\n  "timelineChain": ["从早期微小妥协/未说清约定 → 中期累积 → 当下显性破口 的清晰脉络步骤"],\n  "actionBoundaries": ["当下即可落地的 3-4 条小步边界与沟通原则"]\n}`,
-      { effort: isDeep ? 'medium' : 'low', maxTokens: 2000 }
+      { effort: isDeep ? 'medium' : 'low', maxTokens: 2000, llmConfig }
     );
     const s3 = extractJson(s3Raw) || {};
     job.summary = sanitizeOut(s3.summary || '已完成多破口关联脉络梳理。');
@@ -390,10 +391,11 @@ async function runPipeline(jobId) {
 
     // Stage 4: 报告与 AI 交接包成稿
     updateStage(job, 'report', 'running', '正在撰写面向用户的深度解读报告与 AI 接续包…', 90);
+    await throttleOfficial();
     const mdRaw = await callAstra(
       '你是许知言。用清晰、真诚、温和且不灌鸡汤的大白话写一份关系解读分析报告（Markdown 格式）。严禁使用「纺锤」「SPINDLE」，严禁使用空洞的 AI 套话。结构清晰：一、整体脉络；二、逐个破口与长期隐患；三、把这些现象连起来的共同根因；四、接下来能做的小步与需要确认的问题。',
       `标题：${job.title}\n\n整体摘要：${job.summary}\n\n客观事实：\n${job.facts.map(f => `- ${f}`).join('\n') || '- 见原始上下文'}\n\n破口溯源：\n${breachDigest}\n\n脉络演化：\n${job.timelineChain.map((t, i) => `${i + 1}. ${t}`).join('\n')}\n\n共同根因：\n${job.sharedRoots.map(r => `- ${r}`).join('\n')}\n\n可落地边界：\n${job.actionBoundaries.map(a => `- ${a}`).join('\n')}\n\n请写出完整、连贯、读起来像真人清醒剖析的 Markdown 报告。`,
-      { effort: isDeep ? 'medium' : 'low', maxTokens: 4096 }
+      { effort: isDeep ? 'medium' : 'low', maxTokens: 4096, llmConfig }
     );
     job.markdownReport = sanitizeOut(mdRaw);
     job.aiHandoffJson = {
@@ -435,11 +437,12 @@ async function runPipeline(jobId) {
     saveJob(job);
     emitJob(job.id, 'error', { id: job.id, error: job.error });
   } finally {
+    jobLlmConfigs.delete(jobId);
     runningJobs.delete(jobId);
   }
 }
 
-export function createReportJob({ context, focusQuestions = [], depth = 'deep' }) {
+export function createReportJob({ context, focusQuestions = [], depth = 'deep', llmConfig = null }) {
   const cleanContext = String(context || '').trim();
   if (!cleanContext) throw new Error('请先提供客观事实描述与关系上下文');
   if (cleanContext.length > 40000) throw new Error('上下文长度超过 40,000 字符上限');
@@ -470,6 +473,7 @@ export function createReportJob({ context, focusQuestions = [], depth = 'deep' }
     updatedAt: new Date().toISOString()
   };
   saveJob(job);
+  jobLlmConfigs.set(id, normalizeLlmConfig(llmConfig, true));
   setImmediate(() => { runPipeline(id).catch(() => {}); });
   return job;
 }

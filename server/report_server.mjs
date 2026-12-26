@@ -7,6 +7,12 @@ import { fileURLToPath } from 'node:url';
 import { getKnowledgeIndex } from './kb_index.mjs';
 import { createReportJob, listJobs, loadJob, subscribeJob } from './analyzer.mjs';
 import { scheduleBackgroundAutoUpdate, readUpdateStatus } from './auto_update.mjs';
+import {
+  normalizeLlmConfig,
+  callOfficialTerminal,
+  streamCustomLlm,
+  testLlmConfig
+} from './llm_client.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, '..');
@@ -315,6 +321,10 @@ function inferDomain(query, hits) {
   return hitDom || '与自己';
 }
 
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
 async function handleAskStream(req, res) {
   const body = await readJsonBody(req);
   const query = String(body.query || '').trim();
@@ -322,6 +332,7 @@ async function handleAskStream(req, res) {
   const chatMode = body.chat_mode !== false && body.mode !== 'deep';
   const history = Array.isArray(body.history) ? body.history.slice(-12) : [];
   const sessionSummary = String(body.session_summary || '').trim();
+  const llmCfg = normalizeLlmConfig(body.llmConfig, true);
 
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -331,11 +342,96 @@ async function handleAskStream(req, res) {
   });
 
   const clientCtrl = new AbortController();
-  req.on('close', () => clientCtrl.abort());
+  res.on('close', () => {
+    if (!res.writableEnded) clientCtrl.abort();
+  });
 
   try {
     const kb = await getKnowledgeIndex();
-    // 优先使用自带的真实许知言 v3.2.3 后端准备材料
+
+    // 默认路径：直接调用许知言官方服务器桌面接口（零密钥、无需小程序环境）
+    if (llmCfg.provider === 'official') {
+      let ticks = 0;
+      res.write(sseFrame('thinking', { ticks }));
+      const hb = setInterval(() => {
+        if (!res.writableEnded && !clientCtrl.signal.aborted) {
+          ticks++;
+          res.write(sseFrame('thinking', { ticks }));
+        }
+      }, 1000);
+
+      let official = null;
+      try {
+        official = await callOfficialTerminal({
+          query,
+          history,
+          sessionSummary,
+          signal: clientCtrl.signal
+        });
+      } finally {
+        clearInterval(hb);
+      }
+      if (clientCtrl.signal.aborted || res.writableEnded) return;
+
+      const replyText = cleanOut(official.reply || '');
+      const route = {
+        category: cleanOut(official.category || '与自己'),
+        subCategory: cleanOut(official.subCategory || ''),
+        routeSource: official.routeSource || 'official'
+      };
+      if (official.leaf) route.leaf = cleanOut(official.leaf);
+
+      let highlightIds = Array.isArray(official.axiomTrace?.graphHighlightIds)
+        ? official.axiomTrace.graphHighlightIds.filter(Boolean)
+        : [];
+      let axioms = Array.isArray(official.axiomTrace?.axioms) ? official.axiomTrace.axioms : [];
+      if (!highlightIds.length) {
+        const hits = kb.searchPublicKnowledge(`${query} ${replyText.slice(0, 120)}`, 5);
+        const seedIds = hits.nodes.map(n => n.id).slice(0, 4);
+        const traced = kb.traceCausalPaths(seedIds, 2, 32);
+        highlightIds = traced.nodes.slice(0, 32).map(n => n.id);
+        if (!axioms.length) {
+          axioms = hits.nodes.slice(0, 5).map(n => ({ id: n.id, title: n.title }));
+        }
+      }
+
+      const metaPayload = {
+        floatingTags: Array.isArray(official.floatingTags) ? official.floatingTags.map(cleanOut) : [],
+        retrievalSource: official.retrievalSource || 'xuzhiyan-official',
+        knowledge: official.knowledge || {},
+        axiomTrace: {
+          coreIds: Array.isArray(official.axiomTrace?.coreIds) && official.axiomTrace.coreIds.length ? official.axiomTrace.coreIds : ['W'],
+          axioms,
+          branches: Array.isArray(official.axiomTrace?.branches) && official.axiomTrace.branches.length ? official.axiomTrace.branches : [route.category],
+          graphHighlightIds: highlightIds
+        },
+        wasmUsed: Boolean(kb.stats?.wasmReady)
+      };
+
+      res.write(sseFrame('meta', metaPayload));
+      res.write(sseFrame('route', route));
+      res.write(sseFrame('tree_bloom', route));
+
+      // 平滑分片输出，保持自然阅读节奏
+      const chunkSize = 26;
+      for (let i = 0; i < replyText.length && !clientCtrl.signal.aborted && !res.writableEnded; i += chunkSize) {
+        res.write(sseFrame('delta', { text: replyText.slice(i, i + chunkSize) }));
+        if (i + chunkSize < replyText.length) await sleep(10);
+      }
+
+      if (!res.writableEnded) {
+        res.write(sseFrame('done', {
+          reply: replyText.trim(),
+          ...route,
+          sessionSummary: cleanOut(official.sessionSummary || sessionSummary),
+          retrievalSource: metaPayload.retrievalSource
+        }));
+        res.end();
+      }
+      return;
+    }
+
+    // 自定义 API 路径：复用本地知识星图与可选公开库，再按用户所选协议直连
     const prepared = await prepareViaRealBackend({
       query,
       chat_mode: chatMode,
@@ -426,66 +522,33 @@ ${evidenceBlock || '- 起点 W：选择去爱（自由选择与边界）'}`;
       return;
     }
 
-    const apiKey = resolveApiKey();
-    const llmEndpoint = resolveLlmEndpoint();
-    const llmModel = resolveLlmModel();
-    if (!apiKey || !llmEndpoint) {
-      res.write(sseFrame('error', { error: '请先配置环境变量 XZY_LLM_ENDPOINT 与 XZY_LLM_API_KEY（或 OPENAI_API_KEY）' }));
+    if (!llmCfg.endpoint) {
+      const fallbackEndpoint = resolveLlmEndpoint();
+      if (fallbackEndpoint) llmCfg.endpoint = fallbackEndpoint;
+    }
+    if (!llmCfg.apiKey && !llmCfg.endpoint) {
+      res.write(sseFrame('error', { error: '请先在右上角「接口设置」中填写自定义 API 地址，或切换回许知言官方服务' }));
       res.end();
       return;
     }
 
-    const upstream = await fetch(llmEndpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'text/event-stream',
-        'Authorization': `Bearer ${apiKey}`
-      },
-      body: JSON.stringify({
-        model: llmModel,
-        stream: true,
-        max_tokens: chatMode ? 2048 : 8192,
-        reasoning_effort: 'low',
-        messages
-      }),
-      signal: clientCtrl.signal
-    });
-    if (!upstream.ok || !upstream.body) {
-      throw new Error(`模型服务 HTTP ${upstream.status}`);
-    }
-
-    const reader = upstream.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = '';
     let headerBuf = '';
     let reply = '';
     let bloomSent = false;
     let finalRoute = { ...routeFallback };
 
     const emitBody = text => {
-      if (!text) return;
+      if (!text || res.writableEnded) return;
       const safe = cleanOut(text);
       reply += safe;
       res.write(sseFrame('delta', { text: safe }));
     };
 
-    while (!clientCtrl.signal.aborted) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split(/\r?\n/);
-      buf = lines.pop() ?? '';
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
-        let obj;
-        try { obj = JSON.parse(payload); } catch { continue; }
-        const piece = obj.choices?.[0]?.delta?.content;
-        if (!piece) continue;
-
+    await streamCustomLlm(messages, llmCfg, {
+      signal: clientCtrl.signal,
+      defaultMaxTokens: chatMode ? 2048 : 8192,
+      onDelta: piece => {
+        if (!piece || res.writableEnded) return;
         if (!bloomSent) {
           headerBuf += piece;
           const parsed = parseCategoryHeader(headerBuf, routeFallback);
@@ -512,9 +575,9 @@ ${evidenceBlock || '- 起点 W：选择去爱（自由选择与边界）'}`;
           emitBody(piece);
         }
       }
-    }
+    });
 
-    if (!bloomSent) {
+    if (!bloomSent && !res.writableEnded) {
       const parsed = parseCategoryHeader(headerBuf, routeFallback);
       finalRoute = parsed.route;
       const rest = parsed.match ? headerBuf.slice(parsed.match[0].length) : headerBuf;
@@ -561,11 +624,19 @@ const server = http.createServer(async (req, res) => {
         service: 'xuzhiyan-deep-analysis',
         stats: kb.stats,
         advisorBackend,
-        modelReady: Boolean(resolveApiKey() && resolveLlmEndpoint()),
+        defaultProvider: 'official',
+        modelReady: true,
+        customEnvReady: Boolean(resolveApiKey() && resolveLlmEndpoint()),
         chatReady: true,
         mcpReady: true,
         update: readUpdateStatus(WEB_ROOT)
       });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/test-llm') {
+      const body = await readJsonBody(req);
+      const result = await testLlmConfig(body.llmConfig);
+      return sendJson(res, result.ok ? 200 : 400, result);
     }
 
     if (req.method === 'POST' && pathname === '/api/ask-stream') {
@@ -593,7 +664,8 @@ const server = http.createServer(async (req, res) => {
       const job = createReportJob({
         context: body.context,
         focusQuestions: body.focusQuestions,
-        depth: body.depth
+        depth: body.depth,
+        llmConfig: body.llmConfig
       });
       return sendJson(res, 202, {
         ok: true,
@@ -682,10 +754,14 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, async () => {
   startAdvisorBridge();
-  scheduleBackgroundAutoUpdate({ silent: false });
+  const scheduled = scheduleBackgroundAutoUpdate({ silent: false });
+  const upd = readUpdateStatus(WEB_ROOT);
+  const updNote = upd.disabled
+    ? '自动更新已关闭'
+    : (scheduled ? '后台已开始检查自动更新' : (upd.lastStatus === 'updated' ? `上次自动更新至 v${upd.localVersion}` : `当前版本 v${upd.localVersion}`));
   const kb = await getKnowledgeIndex().catch(e => {
     console.error('[report_server] KB warm-up warning:', e.message);
     return null;
   });
-  console.log(`XUZHIYAN_SERVER_READY http://${HOST}:${PORT}/ | nodes=${kb?.stats?.nodeCount ?? '?'} edges=${kb?.stats?.edgeCount ?? '?'} wasm=${kb?.stats?.wasmReady ?? false}`);
+  console.log(`XUZHIYAN_SERVER_READY http://${HOST}:${PORT}/ | nodes=${kb?.stats?.nodeCount ?? '?'} edges=${kb?.stats?.edgeCount ?? '?'} wasm=${kb?.stats?.wasmReady ?? false} | ${updNote}`);
 });

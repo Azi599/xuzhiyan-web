@@ -1,6 +1,6 @@
 # 许知言 · 知识星图
 
-面向「许知言」知识图谱的 3D 交互界面与本地全栈服务：内置全量 **5,043 个节点 / 16,637 条有向关系** 与 11 KB Blood WASM 计算内核，开箱即用；支持连接任意 OpenAI 兼容大模型接口进行流式对话与多阶段深度关系脉络分析，提供标准 **stdio MCP Server**、配套 Skill 与**运行自动更新**能力。
+面向「许知言」知识图谱的 3D 交互界面与本地全栈服务：内置全量 **5,043 个节点 / 16,637 条有向关系** 与 11 KB Blood WASM 计算内核，**默认直连许知言官方服务器作答，无需配置任何 API Key，双击即用**；同时支持在右上角「接口设置」自由切换自定义 API（OpenAI 兼容 / OpenAI Responses / Anthropic / Gemini，支持自定义请求头、附加参数与提示词覆盖），并提供标准 **stdio MCP Server**、配套 Skill 与**运行自动更新**能力。
 
 ## 核心亮点
 
@@ -34,14 +34,17 @@
    git clone https://github.com/Azi599/xuzhiyan-web.git
    cd xuzhiyan-web
    ```
-2. 配置任意 OpenAI 兼容大模型接口与密钥（仅运行时读取，**严禁写入代码或配置文件**）：
-   ```powershell
-   # Windows PowerShell（永久写入当前用户环境变量）
-   [Environment]::SetEnvironmentVariable("XZY_LLM_ENDPOINT", "https://api.openai.com/v1/chat/completions", "User")
-   [Environment]::SetEnvironmentVariable("XZY_LLM_API_KEY", "<你的密钥>", "User")
-   [Environment]::SetEnvironmentVariable("XZY_LLM_MODEL", "gpt-4o-mini", "User")
-   ```
-   > 也可以直接设置通用的 `OPENAI_API_KEY`（及可选的 `OPENAI_BASE_URL`）。
+2. （可选）无需配置即可直接启动，默认使用许知言官方服务器作答。如需改用自己的大模型，启动后点击右上角 **「接口设置」** 切换为「自定义 API」，支持：
+   - **OpenAI 兼容**（DeepSeek / SiliconFlow / OpenRouter / 本地 Ollama / vLLM 等）
+   - **OpenAI Responses**、**Anthropic**、**Gemini**
+   - 自由配置：接口地址、API Key（可留空）、模型名、认证方式（`auto` / `Bearer` / `x-api-key` / `none`）、`Temperature`、`Max Tokens`、`reasoning_effort`、自定义请求头 JSON、附加请求体参数 JSON、系统提示词（追加/覆盖）。
+   - 配置仅保存在本地浏览器 `localStorage`，也可通过环境变量提供默认配置：
+     ```powershell
+     [Environment]::SetEnvironmentVariable("XZY_PROVIDER", "custom", "User")
+     [Environment]::SetEnvironmentVariable("XZY_LLM_ENDPOINT", "https://api.openai.com/v1/chat/completions", "User")
+     [Environment]::SetEnvironmentVariable("XZY_LLM_API_KEY", "<你的密钥>", "User")
+     [Environment]::SetEnvironmentVariable("XZY_LLM_MODEL", "gpt-4o-mini", "User")
+     ```
 3. Windows 用户直接双击 **`启动许知言.cmd`**，或在终端运行：
    ```bash
    node server/report_server.mjs
@@ -112,6 +115,7 @@ xuzhiyan-web/
 ├── version.json                # 当前版本信息
 ├── blood-kernel/               # Blood WASM 内核源码与包定义
 ├── server/
+│   ├── llm_client.mjs          # 官方后端与多协议自定义 API 统一适配层
 │   ├── auto_update.mjs         # 零阻塞运行自动更新器
 │   ├── xzy_advisor_bridge.py   # 可选只读本地知识库 Worker
 │   ├── report_server.mjs       # 静态托管 + SSE 流式问答 + 长任务服务
@@ -126,10 +130,10 @@ xuzhiyan-web/
 ## 自动化验证
 
 ```bash
-# 离线 6 门禁（禁词/隐私/密钥、Blood WASM、渲染契约、SSE 协议、MCP stdio、自动更新安全门禁）
+# 离线 7 门禁（禁词/隐私/密钥、Blood WASM、渲染契约、SSE 协议、MCP stdio、自动更新安全、多协议接口）
 node verify.cjs
 
-# 含本地外部知识库 Worker 联调的 7 门禁
+# 含本地外部知识库 Worker 联调的 8 门禁
 node verify.cjs --live
 ```
 

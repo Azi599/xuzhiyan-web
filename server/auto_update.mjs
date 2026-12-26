@@ -315,25 +315,35 @@ export function applyArchiveToRoot(targzBuffer, targetRoot, meta = {}) {
   return { written, version: version || '1.0.0', sha: meta.sha || null };
 }
 
-function hasGitExecutable() {
-  try {
-    execFileSync('git', ['--version'], { stdio: 'ignore', timeout: 4000 });
-    return true;
-  } catch {
-    return false;
+function findGitExecutable() {
+  const candidates = process.platform === 'win32'
+    ? [
+        'git',
+        'C:\\Program Files\\Git\\cmd\\git.exe',
+        'C:\\Program Files (x86)\\Git\\cmd\\git.exe'
+      ]
+    : ['git'];
+  for (const cmd of candidates) {
+    if (cmd.includes('\\') && !fs.existsSync(cmd)) continue;
+    try {
+      execFileSync(cmd, ['--version'], { stdio: 'ignore', timeout: 4000 });
+      return cmd;
+    } catch {}
   }
+  return null;
 }
 
 function getGitInfo(rootDir) {
   const gitDir = path.join(rootDir, '.git');
-  if (!fs.existsSync(gitDir)) return { hasGitDir: false, gitAvailable: false, sha: null, dirty: false };
-  if (!hasGitExecutable()) return { hasGitDir: true, gitAvailable: false, sha: null, dirty: false };
+  if (!fs.existsSync(gitDir)) return { hasGitDir: false, gitAvailable: false, gitBin: null, sha: null, dirty: false };
+  const gitBin = findGitExecutable();
+  if (!gitBin) return { hasGitDir: true, gitAvailable: false, gitBin: null, sha: null, dirty: false };
   try {
-    const sha = execFileSync('git', ['-C', rootDir, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).trim();
-    const porcelain = execFileSync('git', ['-C', rootDir, 'status', '--porcelain'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).trim();
-    return { hasGitDir: true, gitAvailable: true, sha: sha || null, dirty: Boolean(porcelain) };
+    const sha = execFileSync(gitBin, ['-C', rootDir, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).trim();
+    const porcelain = execFileSync(gitBin, ['-C', rootDir, 'status', '--porcelain'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).trim();
+    return { hasGitDir: true, gitAvailable: true, gitBin, sha: sha || null, dirty: Boolean(porcelain) };
   } catch {
-    return { hasGitDir: true, gitAvailable: false, sha: null, dirty: false };
+    return { hasGitDir: true, gitAvailable: false, gitBin: null, sha: null, dirty: false };
   }
 }
 
@@ -533,9 +543,9 @@ export async function performUpdate(opts = {}) {
         return skip;
       }
       try {
-        execFileSync('git', ['-C', rootDir, 'fetch', 'origin', branch], { stdio: 'ignore', timeout: 45000 });
-        execFileSync('git', ['-C', rootDir, 'pull', '--ff-only', 'origin', branch], { stdio: 'ignore', timeout: 45000 });
-        const newSha = execFileSync('git', ['-C', rootDir, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+        execFileSync(git.gitBin, ['-C', rootDir, 'fetch', 'origin', branch], { stdio: 'ignore', timeout: 45000 });
+        execFileSync(git.gitBin, ['-C', rootDir, 'pull', '--ff-only', 'origin', branch], { stdio: 'ignore', timeout: 45000 });
+        const newSha = execFileSync(git.gitBin, ['-C', rootDir, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
         const verObj = readJsonSafe(getPaths(rootDir).versionFile) || {};
         try { fs.unlinkSync(cacheFile); } catch {}
         const done = {

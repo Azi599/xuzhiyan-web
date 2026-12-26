@@ -30,6 +30,9 @@
 
     <div class="top-actions">
       <span id="statusDot" class="status-dot" title="连接中" aria-label="连接状态"></span>
+      <button id="btnApiSettings" class="icon-button" type="button" aria-label="接口设置" title="接口设置">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
+      </button>
       <button id="stageChatToggle" class="icon-button" type="button" aria-label="展开对话" title="展开对话">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
       </button>
@@ -166,6 +169,111 @@
       </div>
     </aside>
   </main>
+
+  <div id="apiSettingsModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="apiModalTitle">
+    <div class="modal-card api-modal">
+      <div class="modal-header">
+        <h2 id="apiModalTitle">接口设置</h2>
+        <button id="btnCloseApiModal" class="icon-button" type="button" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="provider-switch" role="tablist" aria-label="服务来源">
+        <button id="apiProviderOfficial" class="active" role="tab" type="button" aria-selected="true">许知言官方</button>
+        <button id="apiProviderCustom" role="tab" type="button" aria-selected="false">自定义 API</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="apiOfficialPane" class="api-pane">
+          <div class="official-pill">
+            <span class="official-dot" aria-hidden="true"></span>
+            <span>许知言官方服务</span>
+          </div>
+        </div>
+
+        <div id="apiCustomPane" class="api-pane" hidden>
+          <label class="field-label" for="apiProtocol">协议格式</label>
+          <select id="apiProtocol" class="api-input">
+            <option value="openai">OpenAI 兼容</option>
+            <option value="openai-responses">OpenAI Responses</option>
+            <option value="anthropic">Anthropic</option>
+            <option value="gemini">Gemini</option>
+          </select>
+
+          <label class="field-label" for="apiEndpoint">接口地址</label>
+          <input id="apiEndpoint" class="api-input" type="url" placeholder="https://..." autocomplete="off">
+
+          <label class="field-label" for="apiKey">API Key</label>
+          <div class="api-key-row">
+            <input id="apiKey" class="api-input" type="password" placeholder="API Key" autocomplete="off">
+            <button id="btnToggleApiKey" class="ghost-pill" type="button">显示</button>
+          </div>
+
+          <label class="field-label" for="apiModel">模型名称</label>
+          <input id="apiModel" class="api-input" type="text" placeholder="模型名称" autocomplete="off">
+
+          <details class="api-advanced">
+            <summary>高级参数</summary>
+            <div class="api-advanced-grid">
+              <div>
+                <label class="field-label" for="apiAuthMode">认证方式</label>
+                <select id="apiAuthMode" class="api-input">
+                  <option value="auto">自动</option>
+                  <option value="bearer">Bearer</option>
+                  <option value="x-api-key">x-api-key</option>
+                  <option value="none">无</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="apiReasoningEffort">推理强度</label>
+                <select id="apiReasoningEffort" class="api-input">
+                  <option value="">默认</option>
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                  <option value="max">max</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="apiTemperature">Temperature</label>
+                <input id="apiTemperature" class="api-input" type="number" step="0.05" min="0" max="2" placeholder="默认">
+              </div>
+              <div>
+                <label class="field-label" for="apiMaxTokens">Max Tokens</label>
+                <input id="apiMaxTokens" class="api-input" type="number" step="1" min="1" placeholder="默认">
+              </div>
+            </div>
+
+            <label class="field-label" for="apiCustomHeaders">自定义请求头</label>
+            <textarea id="apiCustomHeaders" class="api-input api-mono" rows="2" placeholder="{}" spellcheck="false"></textarea>
+
+            <label class="field-label" for="apiExtraBody">附加请求参数</label>
+            <textarea id="apiExtraBody" class="api-input api-mono" rows="2" placeholder="{}" spellcheck="false"></textarea>
+
+            <label class="field-label" for="apiSystemMode">提示词方式</label>
+            <select id="apiSystemMode" class="api-input">
+              <option value="append">追加</option>
+              <option value="replace">覆盖</option>
+            </select>
+
+            <label class="field-label" for="apiSystemPrompt">系统提示词</label>
+            <textarea id="apiSystemPrompt" class="api-input" rows="3" placeholder="留空使用默认"></textarea>
+          </details>
+        </div>
+
+        <div id="apiTestStatus" class="api-status" hidden></div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btnApiTest" class="ghost-pill" type="button">测试连接</button>
+        <div class="modal-footer-right">
+          <button id="btnApiReset" class="ghost-pill" type="button">重置</button>
+          <button id="btnApiSave" class="primary-button modal-save-btn" type="button">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <script src="./graph_kernel_loader.js"></script>
   <script src="./graph_data.js"></script>

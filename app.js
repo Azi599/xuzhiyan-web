@@ -4,7 +4,88 @@
 
   const DEFAULT_API_BASE = 'https://swwdjx.top/advisor/api';
   const DEFAULT_REPORT_API = 'http://127.0.0.1:18790';
+  const API_CONFIG_STORAGE_KEY = 'xzy_api_config_v1';
   const $ = id => document.getElementById(id);
+
+  function defaultApiConfig() {
+    return {
+      provider: 'official',
+      protocol: 'openai',
+      endpoint: '',
+      apiKey: '',
+      model: '',
+      authMode: 'auto',
+      temperature: '',
+      maxTokens: '',
+      reasoningEffort: '',
+      customHeaders: {},
+      extraBody: {},
+      systemPromptMode: 'append',
+      systemPrompt: ''
+    };
+  }
+
+  function loadApiConfig() {
+    try {
+      if (typeof localStorage === 'undefined') return defaultApiConfig();
+      const raw = localStorage.getItem(API_CONFIG_STORAGE_KEY);
+      if (!raw) return defaultApiConfig();
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return defaultApiConfig();
+      return {
+        ...defaultApiConfig(),
+        ...parsed,
+        provider: parsed.provider === 'custom' ? 'custom' : 'official',
+        customHeaders: parsed.customHeaders && typeof parsed.customHeaders === 'object' && !Array.isArray(parsed.customHeaders) ? parsed.customHeaders : {},
+        extraBody: parsed.extraBody && typeof parsed.extraBody === 'object' && !Array.isArray(parsed.extraBody) ? parsed.extraBody : {}
+      };
+    } catch {
+      return defaultApiConfig();
+    }
+  }
+
+  function saveApiConfig(cfg) {
+    apiConfig = {
+      ...defaultApiConfig(),
+      ...(cfg && typeof cfg === 'object' ? cfg : {}),
+      provider: cfg?.provider === 'custom' ? 'custom' : 'official'
+    };
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(API_CONFIG_STORAGE_KEY, JSON.stringify(apiConfig));
+      }
+    } catch {}
+    syncApiButtonIndicator();
+  }
+
+  function buildPayloadLlmConfig() {
+    if (apiConfig.provider !== 'custom') return { provider: 'official' };
+    return {
+      provider: 'custom',
+      protocol: apiConfig.protocol || 'openai',
+      endpoint: apiConfig.endpoint || '',
+      apiKey: apiConfig.apiKey || '',
+      model: apiConfig.model || '',
+      authMode: apiConfig.authMode || 'auto',
+      temperature: apiConfig.temperature,
+      maxTokens: apiConfig.maxTokens,
+      reasoningEffort: apiConfig.reasoningEffort || '',
+      customHeaders: apiConfig.customHeaders || {},
+      extraBody: apiConfig.extraBody || {},
+      systemPromptMode: apiConfig.systemPromptMode === 'replace' ? 'replace' : 'append',
+      systemPrompt: apiConfig.systemPrompt || ''
+    };
+  }
+
+  function syncApiButtonIndicator() {
+    const btn = $('btnApiSettings');
+    if (!btn) return;
+    const isCustom = apiConfig.provider === 'custom';
+    btn.classList.toggle('is-custom', isCustom);
+    btn.title = isCustom ? '接口设置（自定义）' : '接口设置（官方）';
+  }
+
+  let apiConfig = loadApiConfig();
 
   function resolveApiBase() {
     try {
@@ -530,7 +611,8 @@
       mode: useChat ? 'chat' : 'deep',
       chat_mode: useChat,
       history: Array.isArray(payload.history) ? payload.history : buildTrimmedHistory(),
-      session_summary: payload.session_summary !== undefined ? payload.session_summary : sessionSummary
+      session_summary: payload.session_summary !== undefined ? payload.session_summary : sessionSummary,
+      llmConfig: payload.llmConfig || buildPayloadLlmConfig()
     };
 
     const ctrl = new AbortController();
@@ -909,7 +991,7 @@
       const res = await fetch(`${REPORT_API}/api/reports`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ context, focusQuestions, depth: deepDepth })
+        body: JSON.stringify({ context, focusQuestions, depth: deepDepth, llmConfig: buildPayloadLlmConfig() })
       });
       const data = await res.json();
       if (!res.ok || !data.ok) throw new Error(data.error || '提交失败');
@@ -1076,8 +1158,173 @@
     } catch {}
   }
 
+  // ===== 接口设置浮层（默认官方 / 自由自定义 API） =====
+  function setApiStatus(state, text) {
+    const el = $('apiTestStatus');
+    if (!el) return;
+    if (!text) {
+      el.hidden = true;
+      el.textContent = '';
+      el.dataset.state = '';
+      return;
+    }
+    el.hidden = false;
+    el.dataset.state = state || '';
+    el.textContent = text;
+  }
+
+  function setModalProviderTab(provider) {
+    const isCustom = provider === 'custom';
+    const bOff = $('apiProviderOfficial'), bCus = $('apiProviderCustom');
+    const pOff = $('apiOfficialPane'), pCus = $('apiCustomPane');
+    if (bOff) { bOff.classList.toggle('active', !isCustom); bOff.setAttribute('aria-selected', String(!isCustom)); }
+    if (bCus) { bCus.classList.toggle('active', isCustom); bCus.setAttribute('aria-selected', String(isCustom)); }
+    if (pOff) pOff.hidden = isCustom;
+    if (pCus) pCus.hidden = !isCustom;
+  }
+
+  function fillApiModalForm(cfg) {
+    const c = { ...defaultApiConfig(), ...(cfg || {}) };
+    setModalProviderTab(c.provider);
+    if ($('apiProtocol')) $('apiProtocol').value = c.protocol || 'openai';
+    if ($('apiEndpoint')) $('apiEndpoint').value = c.endpoint || '';
+    if ($('apiKey')) {
+      $('apiKey').value = c.apiKey || '';
+      $('apiKey').type = 'password';
+    }
+    if ($('btnToggleApiKey')) $('btnToggleApiKey').textContent = '显示';
+    if ($('apiModel')) $('apiModel').value = c.model || '';
+    if ($('apiAuthMode')) $('apiAuthMode').value = c.authMode || 'auto';
+    if ($('apiReasoningEffort')) $('apiReasoningEffort').value = c.reasoningEffort || '';
+    if ($('apiTemperature')) $('apiTemperature').value = c.temperature ?? '';
+    if ($('apiMaxTokens')) $('apiMaxTokens').value = c.maxTokens ?? '';
+    if ($('apiCustomHeaders')) {
+      $('apiCustomHeaders').value = c.customHeaders && Object.keys(c.customHeaders).length
+        ? JSON.stringify(c.customHeaders, null, 2)
+        : '';
+    }
+    if ($('apiExtraBody')) {
+      $('apiExtraBody').value = c.extraBody && Object.keys(c.extraBody).length
+        ? JSON.stringify(c.extraBody, null, 2)
+        : '';
+    }
+    if ($('apiSystemMode')) $('apiSystemMode').value = c.systemPromptMode === 'replace' ? 'replace' : 'append';
+    if ($('apiSystemPrompt')) $('apiSystemPrompt').value = c.systemPrompt || '';
+    setApiStatus('', '');
+  }
+
+  function parseJsonObjectField(raw, label) {
+    const s = String(raw || '').trim();
+    if (!s) return {};
+    let obj;
+    try { obj = JSON.parse(s); } catch {
+      throw new Error(`${label} JSON 格式有误`);
+    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+      throw new Error(`${label}须为 JSON 对象`);
+    }
+    return obj;
+  }
+
+  function readApiModalForm() {
+    const isCustom = Boolean($('apiProviderCustom')?.classList.contains('active'));
+    const customHeaders = parseJsonObjectField($('apiCustomHeaders')?.value, '自定义请求头');
+    const extraBody = parseJsonObjectField($('apiExtraBody')?.value, '附加请求参数');
+    return {
+      provider: isCustom ? 'custom' : 'official',
+      protocol: $('apiProtocol')?.value || 'openai',
+      endpoint: ($('apiEndpoint')?.value || '').trim(),
+      apiKey: ($('apiKey')?.value || '').trim(),
+      model: ($('apiModel')?.value || '').trim(),
+      authMode: $('apiAuthMode')?.value || 'auto',
+      reasoningEffort: $('apiReasoningEffort')?.value || '',
+      temperature: ($('apiTemperature')?.value || '').trim(),
+      maxTokens: ($('apiMaxTokens')?.value || '').trim(),
+      customHeaders,
+      extraBody,
+      systemPromptMode: $('apiSystemMode')?.value === 'replace' ? 'replace' : 'append',
+      systemPrompt: ($('apiSystemPrompt')?.value || '').trim()
+    };
+  }
+
+  function openApiModal() {
+    const modal = $('apiSettingsModal');
+    if (!modal) return;
+    fillApiModalForm(apiConfig);
+    modal.hidden = false;
+  }
+
+  function closeApiModal() {
+    const modal = $('apiSettingsModal');
+    if (!modal) return;
+    modal.hidden = true;
+    setApiStatus('', '');
+  }
+
+  async function testApiConnection() {
+    let draft;
+    try {
+      draft = readApiModalForm();
+    } catch (err) {
+      setApiStatus('err', err?.message || 'JSON 格式有误');
+      return;
+    }
+    const btn = $('btnApiTest');
+    if (btn) btn.disabled = true;
+    setApiStatus('', '连接中…');
+    try {
+      const res = await fetch(`${REPORT_API}/api/test-llm`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ llmConfig: draft })
+      });
+      const json = await res.json().catch(() => ({}));
+      if (json && json.ok) {
+        setApiStatus('ok', `连接正常 · ${json.latencyMs || 0}ms`);
+      } else {
+        setApiStatus('err', json?.error || '连接失败');
+      }
+    } catch {
+      setApiStatus('err', '无法连接本地服务');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   // 事件绑定
   function bindEvents() {
+    $('btnApiSettings')?.addEventListener('click', openApiModal);
+    $('btnCloseApiModal')?.addEventListener('click', closeApiModal);
+    $('apiSettingsModal')?.addEventListener('click', e => {
+      if (e.target === $('apiSettingsModal')) closeApiModal();
+    });
+    $('apiProviderOfficial')?.addEventListener('click', () => { setModalProviderTab('official'); setApiStatus('', ''); });
+    $('apiProviderCustom')?.addEventListener('click', () => { setModalProviderTab('custom'); setApiStatus('', ''); });
+    $('btnToggleApiKey')?.addEventListener('click', () => {
+      const input = $('apiKey');
+      const btn = $('btnToggleApiKey');
+      if (!input || !btn) return;
+      const show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      btn.textContent = show ? '隐藏' : '显示';
+    });
+    $('btnApiTest')?.addEventListener('click', testApiConnection);
+    $('btnApiReset')?.addEventListener('click', () => {
+      fillApiModalForm(defaultApiConfig());
+      setApiStatus('ok', '已重置为官方服务');
+    });
+    $('btnApiSave')?.addEventListener('click', () => {
+      let draft;
+      try {
+        draft = readApiModalForm();
+      } catch (err) {
+        setApiStatus('err', err?.message || 'JSON 格式有误');
+        return;
+      }
+      saveApiConfig(draft);
+      closeApiModal();
+    });
+
     $('wsLiveBtn')?.addEventListener('click', () => switchWorkspace('live'));
     $('wsDeepBtn')?.addEventListener('click', () => switchWorkspace('deep'));
     $('stageChatToggle')?.addEventListener('click', openChat);
@@ -1256,6 +1503,8 @@
       });
       document.addEventListener('keydown', e => {
         if (e.key !== 'Escape') return;
+        const apiModal = $('apiSettingsModal');
+        if (apiModal && !apiModal.hidden) { closeApiModal(); return; }
         const activeTag = document.activeElement?.tagName;
         if (activeTag === 'TEXTAREA' || activeTag === 'INPUT') {
           document.activeElement.blur?.();
@@ -1319,6 +1568,8 @@
     openChat,
     closeChat,
     connectSSE,
+    getApiConfig: () => ({ ...apiConfig }),
+    setApiConfig: cfg => saveApiConfig(cfg),
     engine,
     getState: () => ({
       mode: viewMode,
@@ -1327,11 +1578,13 @@
       sessionSummary,
       history: history.slice(),
       apiBase: API_BASE,
-      reportApi: REPORT_API
+      reportApi: REPORT_API,
+      provider: apiConfig.provider
     })
   };
 
   bindEvents();
+  syncApiButtonIndicator();
   syncModeButtons();
   setAutoRotate(autoRotate);
   applyLayoutClasses();

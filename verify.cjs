@@ -10,7 +10,8 @@ const CHECK_FILES = [
   'index.html', 'styles.css', 'app.js', 'graph_engine.js', 'graph_data.js',
   'graph_kernel_loader.js', 'version.json', 'README.md',
   'server/kb_index.mjs', 'server/analyzer.mjs', 'server/report_server.mjs',
-  'server/mcp_server.mjs', 'server/auto_update.mjs', 'server/xzy_advisor_bridge.py',
+  'server/mcp_server.mjs', 'server/auto_update.mjs', 'server/llm_client.mjs',
+  'server/xzy_advisor_bridge.py',
   'server/skill/xuzhiyan-relation-intake/SKILL.md'
 ];
 
@@ -19,7 +20,7 @@ function testForbiddenAndDataIntegrity() {
     const text = fs.readFileSync(path.join(ROOT, rel), 'utf8');
     const cleaned = rel === 'server/kb_index.mjs'
       ? text.replace(/\/纺锤\|spindle\/gi/g, '/FILTER/')
-      : (rel === 'server/analyzer.mjs' || rel === 'server/report_server.mjs')
+      : (rel === 'server/analyzer.mjs' || rel === 'server/report_server.mjs' || rel === 'server/llm_client.mjs')
         ? text.replace(/\/纺锤\|spindle\/gi/g, '/FILTER/').replace(/「纺锤」|「SPINDLE」|「spindle」/g, '「OLD」')
         : rel === 'server/xzy_advisor_bridge.py'
           ? text.replace(/re\.compile\(r"\\u7eba\\u9524\|spindle"/g, 'CLEAN_RE').replace(/"Sp" \+ "indle"/g, 'ENGINE_CLS')
@@ -566,6 +567,103 @@ async function testAutoUpdaterOffline() {
   }
 }
 
+async function testLlmClientOffline() {
+  const { pathToFileURL } = require('node:url');
+  const mod = await import(pathToFileURL(path.join(ROOT, 'server', 'llm_client.mjs')).href);
+
+  // 1. 默认官方后端
+  const def = mod.normalizeLlmConfig(null, false);
+  assert.equal(def.provider, 'official', 'default provider must be official');
+
+  // 2. 官方历史严格交替、偶数、最多 6 条、单条 <= 3000 字
+  const longText = 'A'.repeat(3500);
+  const h = mod.normalizeOfficialHistory([
+    { role: 'system', content: 'skip' },
+    { role: 'assistant', content: 'orphan' },
+    { role: 'user', content: 'u1', extra: 1 },
+    { role: 'assistant', content: 'a1' },
+    { role: 'user', content: 'u2' },
+    { role: 'assistant', content: 'a2' },
+    { role: 'user', content: 'u3' },
+    { role: 'assistant', content: 'a3' },
+    { role: 'user', content: longText },
+    { role: 'assistant', content: 'a4' },
+    { role: 'user', content: 'dangling' }
+  ]);
+  assert.equal(h.length, 6, 'history must be capped at 6');
+  assert.equal(h.length % 2, 0, 'history must be even');
+  assert.equal(h[0].role, 'user');
+  assert.equal(h[1].role, 'assistant');
+  assert.equal(h[4].content.length, 3000, 'history content must be capped at 3000');
+  assert.deepEqual(Object.keys(h[0]).sort(), ['content', 'role']);
+
+  // 3. 四大协议 URL 补全、保留完整 URL、authMode、customHeaders 覆盖、extraBody 合并
+  assert.equal(mod.resolveProtocolEndpoint('https://proxy.example/v1', 'openai', 'm1'), 'https://proxy.example/v1/chat/completions');
+  assert.equal(mod.resolveProtocolEndpoint('https://proxy.example/v1/chat/completions', 'openai', 'm1'), 'https://proxy.example/v1/chat/completions');
+  assert.equal(mod.resolveProtocolEndpoint('https://proxy.example/v1', 'openai-responses', 'm1'), 'https://proxy.example/v1/responses');
+  assert.equal(mod.resolveProtocolEndpoint('https://proxy.example', 'anthropic', 'm1'), 'https://proxy.example/v1/messages');
+  assert.equal(
+    mod.resolveProtocolEndpoint('https://proxy.example', 'gemini', 'gemini-2.0-flash', true),
+    'https://proxy.example/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse'
+  );
+
+  const msgs = [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }];
+  const rOpenai = mod.buildCustomRequest(msgs, {
+    provider: 'custom',
+    protocol: 'openai',
+    endpoint: 'https://proxy.example/v1',
+    apiKey: 'demo-token',
+    model: 'my-model',
+    temperature: 0.7,
+    reasoningEffort: 'high',
+    customHeaders: { 'X-Custom': 'yes', 'Authorization': 'Bearer override' },
+    extraBody: { top_p: 0.9, model: 'override-model' },
+    systemPrompt: 'extra sys',
+    systemPromptMode: 'replace'
+  }, { stream: true });
+  assert.equal(rOpenai.headers['Authorization'], 'Bearer override');
+  assert.equal(rOpenai.headers['X-Custom'], 'yes');
+  assert.equal(rOpenai.body.model, 'override-model');
+  assert.equal(rOpenai.body.top_p, 0.9);
+  assert.equal(rOpenai.body.reasoning_effort, 'high');
+  assert.equal(rOpenai.body.messages[0].content, 'extra sys');
+
+  const rAnthro = mod.buildCustomRequest(msgs, {
+    provider: 'custom',
+    protocol: 'anthropic',
+    endpoint: 'https://proxy.example',
+    apiKey: 'demo-ant',
+    model: 'claude-x',
+    authMode: 'auto'
+  });
+  assert.equal(rAnthro.headers['x-api-key'], 'demo-ant');
+  assert.equal(rAnthro.headers['anthropic-version'], '2023-06-01');
+  assert.equal(rAnthro.body.system, 'sys');
+
+  const rResp = mod.buildCustomRequest(msgs, {
+    provider: 'custom',
+    protocol: 'openai-responses',
+    endpoint: 'https://proxy.example/v1',
+    apiKey: '',
+    authMode: 'none',
+    model: 'o-local'
+  });
+  assert.equal(rResp.headers['Authorization'], undefined);
+  assert.equal(rResp.body.instructions, 'sys');
+
+  const rGem = mod.buildCustomRequest(msgs, {
+    provider: 'custom',
+    protocol: 'gemini',
+    endpoint: 'https://proxy.example',
+    apiKey: 'demo-gem',
+    model: 'gemini-2.0-flash'
+  }, { stream: false });
+  assert.equal(rGem.headers['x-goog-api-key'], 'demo-gem');
+  assert.equal(rGem.body.systemInstruction.parts[0].text, 'sys');
+
+  console.log('PASS 7/7: 统一接口与多协议门禁(默认官方/历史清洗/4协议补全/鉴权/请求头与Body自由覆盖)');
+}
+
 async function testRealBackendLive() {
   const http = require('node:http');
   const BASE = 'http://127.0.0.1:18790';
@@ -626,10 +724,11 @@ async function testRealBackendLive() {
   await testAppAndSSE();
   await testMcpServerStdio();
   await testAutoUpdaterOffline();
+  await testLlmClientOffline();
   if (process.argv.includes('--live')) {
     await testRealBackendLive();
   }
-  console.log(process.argv.includes('--live') ? 'ALL 7 VERIFY GATES PASSED' : 'ALL 6 VERIFY GATES PASSED');
+  console.log(process.argv.includes('--live') ? 'ALL 8 VERIFY GATES PASSED' : 'ALL 7 VERIFY GATES PASSED');
 })().catch(err => {
   console.error('VERIFY FAILED:', err);
   process.exit(1);
