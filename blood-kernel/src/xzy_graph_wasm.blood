@@ -1,0 +1,332 @@
+namespace xzy_graph_wasm
+
+// 使用 3x3 正交旋转矩阵投影（无万向节死锁，支持 360° 全自由球面旋转）
+@export("project_graph_3d")
+pub fn project_graph_3d(
+    xyz: [f32],
+    count: u32,
+    mat: [f32],
+    cx: f32, cy: f32, scale: f32,
+    mouse_x: f32, mouse_y: f32, hit_r: f32,
+    mut out_screen: [f32],
+) -> i32 {
+    let m0 = mat[0u64];
+    let m1 = mat[1u64];
+    let m2 = mat[2u64];
+    let m3 = mat[3u64];
+    let m4 = mat[4u64];
+    let m5 = mat[5u64];
+    let m6 = mat[6u64];
+    let m7 = mat[7u64];
+    let m8 = mat[8u64];
+
+    let hit_r2 = hit_r * hit_r;
+    let best_hit = -1i32;
+    let best_d2 = hit_r2 + 1.0f32;
+    let best_depth = -100000.0f32;
+    let n = count.to_u64();
+    let i = 0u64;
+    while i < n {
+        let base = i * 3u64;
+        let gx = xyz[base];
+        let gy = xyz[base + 1u64];
+        let gz = xyz[base + 2u64];
+        let rx = m0 * gx + m1 * gy + m2 * gz;
+        let ry = m3 * gx + m4 * gy + m5 * gz;
+        let rz = m6 * gx + m7 * gy + m8 * gz;
+        // 温和透视，正俯视时保持严格 1:1 比例正圆
+        let denom = std.f32.max(0.45f32, 1.0f32 - rz * 0.12f32);
+        let ps = 1.0f32 / denom;
+        let k = scale * ps;
+        let sx = cx + rx * k;
+        let sy = cy - ry * k;
+        let ob = i * 4u64;
+        out_screen[ob] = sx;
+        out_screen[ob + 1u64] = sy;
+        out_screen[ob + 2u64] = rz;
+        out_screen[ob + 3u64] = ps;
+        if hit_r > 0.0f32 {
+            let dx = sx - mouse_x;
+            let dy = sy - mouse_y;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= hit_r2 {
+                if best_hit < 0 || d2 < best_d2 - 4.0f32 || (d2 <= best_d2 + 4.0f32 && rz > best_depth) {
+                    best_hit = i.to_i32();
+                    best_d2 = d2;
+                    best_depth = rz;
+                }
+            }
+        }
+        i = i + 1u64;
+    }
+    best_hit
+}
+
+@export("trace_graph_paths")
+pub fn trace_graph_paths(
+    row_ptr: [u32],
+    col_idx: [u32],
+    node_count: u32,
+    seeds: [u32],
+    seed_count: u32,
+    max_depth: u32,
+    max_visited: u32,
+    mut out_dist: [i32],
+    mut out_parent: [i32],
+    mut queue: [u32],
+) -> i32 {
+    let n = node_count.to_u64();
+    let i = 0u64;
+    while i < n {
+        out_dist[i] = -1i32;
+        out_parent[i] = -1i32;
+        i = i + 1u64;
+    }
+    let head = 0u64;
+    let tail = 0u64;
+    let visited = 0u32;
+    let sc = seed_count.to_u64();
+    let s = 0u64;
+    while s < sc {
+        let u = seeds[s];
+        let ui = u.to_u64();
+        if ui < n && out_dist[ui] < 0 && visited < max_visited {
+            out_dist[ui] = 0i32;
+            out_parent[ui] = -1i32;
+            queue[tail] = u;
+            tail = tail + 1u64;
+            visited = visited + 1u32;
+        }
+        s = s + 1u64;
+    }
+    while head < tail && visited < max_visited {
+        let cur = queue[head];
+        head = head + 1u64;
+        let cui = cur.to_u64();
+        let d = out_dist[cui];
+        if d >= 0 && d < max_depth.to_i32() {
+            let start = row_ptr[cui].to_u64();
+            let stop = row_ptr[cui + 1u64].to_u64();
+            let e = start;
+            while e < stop && visited < max_visited {
+                let nb = col_idx[e];
+                let nbi = nb.to_u64();
+                if nbi < n && out_dist[nbi] < 0 {
+                    out_dist[nbi] = d + 1i32;
+                    out_parent[nbi] = cur.to_i32();
+                    queue[tail] = nb;
+                    tail = tail + 1u64;
+                    visited = visited + 1u32;
+                }
+                e = e + 1u64;
+            }
+        }
+    }
+    visited.to_i32()
+}
+
+fn eval_world(rpn: [u32], known_mask: u32, val_mask: u32, vw_bit: [u32], world: u32) -> u32 {
+    let stack = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+                 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+                 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+                 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let sp = 0u32;
+    let rp = 0u64;
+    let rlen = rpn.len();
+    while rp < rlen {
+        let tok = rpn[rp];
+        if tok < 100u32 {
+            let bit = 1u32 << tok;
+            let v = 0u32;
+            if (known_mask & bit) != 0u32 {
+                v = (val_mask >> tok) & 1u32;
+            } else {
+                let wb = vw_bit[tok.to_u64()];
+                v = (world >> wb) & 1u32;
+            }
+            stack[sp.to_u64()] = v;
+            sp = sp + 1u32;
+        } else if tok == 100u32 {
+            let a = stack[(sp - 1u32).to_u64()];
+            let r = 0u32;
+            if a == 0u32 {
+                r = 1u32;
+            }
+            stack[(sp - 1u32).to_u64()] = r;
+        } else if tok == 101u32 {
+            let b = stack[(sp - 1u32).to_u64()];
+            let a = stack[(sp - 2u32).to_u64()];
+            sp = sp - 1u32;
+            let r = 0u32;
+            if a != 0u32 && b != 0u32 {
+                r = 1u32;
+            }
+            stack[(sp - 1u32).to_u64()] = r;
+        } else {
+            let b = stack[(sp - 1u32).to_u64()];
+            let a = stack[(sp - 2u32).to_u64()];
+            sp = sp - 1u32;
+            let r = 0u32;
+            if a != 0u32 || b != 0u32 {
+                r = 1u32;
+            }
+            stack[(sp - 1u32).to_u64()] = r;
+        }
+        rp = rp + 1u64;
+    }
+    stack[(sp - 1u32).to_u64()]
+}
+
+fn count_yes(rpn: [u32], num_vars: u32, known_mask: u32, val_mask: u32) -> u32 {
+    let vw_bit = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    let num_bits = 0u32;
+    let v = 0u32;
+    while v < num_vars {
+        let bit = 1u32 << v;
+        if (known_mask & bit) == 0u32 {
+            vw_bit[v.to_u64()] = num_bits;
+            num_bits = num_bits + 1u32;
+        }
+        v = v + 1u32;
+    }
+    let nw = 1u32 << num_bits;
+    let yes = 0u32;
+    let w = 0u32;
+    while w < nw {
+        let r = eval_world(rpn, known_mask, val_mask, vw_bit, w);
+        if r != 0u32 {
+            yes = yes + 1u32;
+        }
+        w = w + 1u32;
+    }
+    yes
+}
+
+fn count_total(num_vars: u32, known_mask: u32) -> u32 {
+    let missing = 0u32;
+    let v = 0u32;
+    while v < num_vars {
+        let bit = 1u32 << v;
+        if (known_mask & bit) == 0u32 {
+            missing = missing + 1u32;
+        }
+        v = v + 1u32;
+    }
+    1u32 << missing
+}
+
+fn truth_of(yes: u32, total: u32) -> u32 {
+    let t = 0u32;
+    if yes == total {
+        t = 1u32;
+    } else if yes > 0u32 {
+        t = 2u32;
+    }
+    t
+}
+
+@export("eval_rpn_trival")
+pub fn eval_rpn_trival(
+    rpn: [u32], num_vars: u32, known_mask: u32, val_mask: u32,
+    mut out_stats: [i32],
+) -> i32 {
+    let total_worlds = count_total(num_vars, known_mask);
+    let yes_count = count_yes(rpn, num_vars, known_mask, val_mask);
+    let truth = truth_of(yes_count, total_worlds);
+    let best_ask = -1i32;
+    if truth == 2u32 {
+        let remaining = total_worlds / 2u32;
+        let i = 0u32;
+        while i < num_vars {
+            if best_ask < 0 {
+                let bit = 1u32 << i;
+                if (known_mask & bit) == 0u32 {
+                    let kt = known_mask | bit;
+                    let yt = count_yes(rpn, num_vars, kt, val_mask | bit);
+                    let yf = count_yes(rpn, num_vars, kt, val_mask & ~bit);
+                    if truth_of(yt, remaining) != truth_of(yf, remaining) {
+                        best_ask = i.to_i32();
+                    }
+                }
+            }
+            i = i + 1u32;
+        }
+    }
+    let flip_mask = 0u32;
+    let sufficient = 0u32;
+    if truth != 2u32 {
+        let i = 0u32;
+        while i < num_vars {
+            let bit = 1u32 << i;
+            if (known_mask & bit) != 0u32 {
+                let nyes = count_yes(rpn, num_vars, known_mask, val_mask ^ bit);
+                if truth_of(nyes, total_worlds) != truth {
+                    flip_mask = flip_mask | bit;
+                }
+            }
+            i = i + 1u32;
+        }
+        sufficient = known_mask;
+        let j = 0u32;
+        while j < num_vars {
+            let bit = 1u32 << j;
+            if (sufficient & bit) != 0u32 {
+                let cand = sufficient & ~bit;
+                let nyes = count_yes(rpn, num_vars, cand, val_mask & cand);
+                let ntotal = count_total(num_vars, cand);
+                if truth_of(nyes, ntotal) == truth {
+                    sufficient = cand;
+                }
+            }
+            j = j + 1u32;
+        }
+    }
+    out_stats[0] = truth.to_i32();
+    out_stats[1] = best_ask;
+    out_stats[2] = flip_mask.to_i32();
+    out_stats[3] = sufficient.to_i32();
+    out_stats[4] = yes_count.to_i32();
+    out_stats[5] = total_worlds.to_i32();
+    truth.to_i32()
+}
+
+test "project_graph_3d matrix identity" {
+    let xyz = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32];
+    let mat = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32];
+    let out = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32];
+    let hit = project_graph_3d(xyz, 2u32, mat, 100.0f32, 100.0f32, 50.0f32, 100.0f32, 100.0f32, 12.0f32, mut out);
+    if hit != 0 || out[0] != 100.0f32 || out[4] != 150.0f32 {
+        assert false;
+    }
+}
+
+test "trace_graph_paths bfs" {
+    let row_ptr = [0u32, 2u32, 3u32, 4u32, 5u32, 5u32];
+    let col_idx = [1u32, 2u32, 3u32, 3u32, 4u32];
+    let seeds = [0u32];
+    let dist = [0i32, 0i32, 0i32, 0i32, 0i32];
+    let parent = [0i32, 0i32, 0i32, 0i32, 0i32];
+    let queue = [0u32, 0u32, 0u32, 0u32, 0u32];
+    let count = trace_graph_paths(row_ptr, col_idx, 5u32, seeds, 1u32, 2u32, 5u32, mut dist, mut parent, mut queue);
+    if count != 4 || dist[0] != 0 || dist[1] != 1 || dist[3] != 2 || dist[4] != -1 || parent[3] != 1 {
+        assert false;
+    }
+}
+
+test "eval_rpn_trival unknown" {
+    let rpn = [1u32, 100u32];
+    let out = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32];
+    let r = eval_rpn_trival(rpn, 2u32, 0u32, 0u32, mut out);
+    if r != 2 || out[1] != 1 {
+        assert false;
+    }
+}
+
+test "eval_rpn_trival true" {
+    let rpn = [1u32, 100u32];
+    let out = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32];
+    let r = eval_rpn_trival(rpn, 2u32, 2u32, 2u32, mut out);
+    if r != 0 || out[3] != 2 {
+        assert false;
+    }
+}

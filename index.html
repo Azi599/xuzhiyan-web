@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#05080f">
+  <title>许知言 · 知识星图</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body class="mode-stage workspace-live">
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 28 28" aria-hidden="true">
+        <path d="M4 5.5C6.5 13 21.5 15 24 22.5M24 5.5C21.5 13 6.5 15 4 22.5"/>
+        <ellipse cx="14" cy="5.5" rx="10" ry="2.4"/>
+        <ellipse cx="14" cy="22.5" rx="10" ry="2.4"/>
+        <circle cx="14" cy="14" r="2.5"/>
+      </svg>
+      <div class="brand-text">
+        <strong>许知言</strong>
+        <span>知识星图</span>
+      </div>
+    </div>
+
+    <div class="workspace-switcher" role="tablist" aria-label="工作区模式">
+      <span id="wsThumb" aria-hidden="true"></span>
+      <button id="wsLiveBtn" role="tab" type="button" aria-selected="true">实时对话</button>
+      <button id="wsDeepBtn" role="tab" type="button" aria-selected="false">深度脉络</button>
+    </div>
+
+    <div class="top-actions">
+      <span id="statusDot" class="status-dot" title="连接中" aria-label="连接状态"></span>
+      <button id="stageChatToggle" class="icon-button" type="button" aria-label="展开对话" title="展开对话">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section id="stageViewport" class="stage-viewport" aria-label="知识星图舞台">
+      <canvas id="graphCanvas" tabindex="0" aria-label="许知言知识星图"></canvas>
+
+      <aside id="nodeTooltip" class="node-tooltip" hidden>
+        <div class="tt-meta">
+          <span id="ttLayer"></span>
+          <span id="ttType"></span>
+        </div>
+        <strong id="ttTitle"></strong>
+        <p id="ttClaim"></p>
+      </aside>
+
+      <div id="spotlightDock" class="spotlight-dock">
+        <textarea id="spotlightInput" rows="1" placeholder="向许知言提问…" aria-label="向许知言提问"></textarea>
+        <div class="spotlight-actions">
+          <div class="mode-pills" role="group" aria-label="对话深度">
+            <button id="spotlightChatMode" class="mode-chip active" type="button" aria-pressed="true">简聊</button>
+            <button id="spotlightDeepMode" class="mode-chip" type="button" aria-pressed="false">深度</button>
+          </div>
+          <button id="spotlightSend" class="send-button" type="button" aria-label="发送" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <nav class="camera-controls" aria-label="视角控制">
+        <button id="btnView3D" class="view-pill active" type="button" aria-pressed="true" title="立体全景视角">立体</button>
+        <button id="btnViewTop" class="view-pill" type="button" aria-pressed="false" title="俯视素问树图">树图</button>
+        <span class="ctrl-sep" aria-hidden="true"></span>
+        <button id="btnAutoRotate" aria-pressed="true" type="button" title="切换自动旋转">
+          <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5v14M15 5v14"/></svg>
+          <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg>
+        </button>
+        <button id="btnZoomOut" type="button" aria-label="缩小" title="缩小">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/></svg>
+        </button>
+        <button id="btnResetCam" type="button" aria-label="重置视角" title="重置视角">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10a8 8 0 1 1 1.4 6.7M4 4v6h6"/></svg>
+        </button>
+        <button id="btnZoomIn" type="button" aria-label="放大" title="放大">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+      </nav>
+    </section>
+
+    <aside id="chatDock" class="glass-dock chat-dock" hidden aria-label="实时对话面板">
+      <div class="dock-header">
+        <div class="dock-title-wrap">
+          <h2 id="chatTopic">实时对话</h2>
+        </div>
+        <div class="dock-actions">
+          <button id="btnNewChat" class="ghost-pill" type="button" title="开启新对话">新对话</button>
+          <button id="btnCloseChat" class="icon-button" type="button" aria-label="收起对话" title="收起">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="dock-scroll" id="chatMessages">
+        <p id="chatEmptyHint" class="empty-hint">说说眼下的处境。</p>
+      </div>
+
+      <div class="dock-composer">
+        <textarea id="chatInput" rows="1" placeholder="继续说下去…" aria-label="对话输入"></textarea>
+        <div class="composer-footer">
+          <div class="mode-pills" role="group" aria-label="回答深度">
+            <button id="chatModeChat" class="mode-chip active" type="button" aria-pressed="true">简聊</button>
+            <button id="chatModeDeep" class="mode-chip" type="button" aria-pressed="false">深度</button>
+          </div>
+          <button id="chatSendBtn" class="send-button" type="button" aria-label="发送" disabled>
+            <svg class="icon-send" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+            <svg class="icon-stop" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <aside id="deepDock" class="glass-dock deep-dock" hidden aria-label="深度脉络分析面板">
+      <div class="dock-header">
+        <div class="dock-title-wrap">
+          <h2>深度脉络</h2>
+        </div>
+        <button id="deepCloseBtn" class="icon-button" type="button" aria-label="收起" title="收起">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div id="deepServiceStatus" class="service-status" data-state="checking" hidden></div>
+
+      <div class="deep-tabs" role="tablist">
+        <button id="deepTabNew" class="active" role="tab" type="button" aria-selected="true">新建分析</button>
+        <button id="deepTabList" role="tab" type="button" aria-selected="false">历史报告</button>
+      </div>
+
+      <div class="dock-scroll">
+        <div id="deepNewPanel" class="deep-panel">
+          <label class="field-label" for="deepContextInput">关系上下文</label>
+          <textarea id="deepContextInput" rows="6" placeholder="粘贴事实经过与困惑…"></textarea>
+
+          <label class="field-label" for="deepFocusInput">重点追问（可选）</label>
+          <input id="deepFocusInput" type="text" placeholder="想重点厘清的问题">
+
+          <div class="depth-row">
+            <div class="depth-options" role="group" aria-label="分析深度">
+              <button id="deepDepthQuick" type="button" aria-pressed="false">快速</button>
+              <button id="deepDepthDeep" class="active" type="button" aria-pressed="true">深度</button>
+            </div>
+          </div>
+
+          <button id="deepSubmitBtn" class="primary-button" type="button">开始分析</button>
+
+          <div id="deepProgressCard" class="progress-card" hidden>
+            <div class="progress-head">
+              <strong id="deepProgressTitle">正在整理关系脉络</strong>
+              <span id="deepProgressPct">0%</span>
+            </div>
+            <div id="deepProgressBar" class="progress-track"><span></span></div>
+            <ol id="deepStageList" class="stage-list"></ol>
+            <p id="deepLogText" class="log-text"></p>
+          </div>
+        </div>
+
+        <div id="deepListPanel" class="deep-panel" hidden>
+          <div id="deepReportList" class="report-list"></div>
+          <div id="deepReportDetail" class="report-detail"></div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="./graph_kernel_loader.js"></script>
+  <script src="./graph_data.js"></script>
+  <script src="./graph_engine.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

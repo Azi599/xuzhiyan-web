@@ -1,0 +1,7 @@
+Package {
+    name: "xzy_graph_wasm",
+    ffi: Ffi {
+        symbols: ["project_graph_3d", "trace_graph_paths", "eval_rpn_trival"],
+        common: Link { ld_flags: ["--export-memory"] },
+    },
+}

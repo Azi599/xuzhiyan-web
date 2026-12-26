@@ -1,0 +1,31 @@
+# 环境变量与密钥（严禁入库）
+.env
+.env.*
+*.key
+*.pem
+
+# 本地运行报告与私有数据
+data/reports/
+data/*.json
+data/*.mp4
+data/*.lock
+data/*.out
+data/*.err
+
+# 临时构建脚本与缓存
+_build/
+__pycache__/
+*.pyc
+node_modules/
+blood-kernel/.blood/
+.DS_Store
+Thumbs.db
+*.log
+
+# 大体积外部数据库与模型权重（运行时只读挂载，不入仓库）
+*.db
+*.db-wal
+*.db-shm
+*.onnx
+*.bin
+*.npz
