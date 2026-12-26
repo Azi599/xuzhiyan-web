@@ -426,10 +426,24 @@ export async function checkForUpdate(opts = {}) {
 
     let remoteVersion = cached?.remoteVersion || localVersion;
     if (!resp.notModified) {
+      let gotVersion = false;
       try {
-        const vr = await fetchJsonWithTimeout(`${rawBase}/${repo}/${branch}/version.json`, {}, 6000);
-        if (vr.data?.version) remoteVersion = String(vr.data.version);
+        const vr = await fetchJsonWithTimeout(`${rawBase}/${repo}/${remoteSha}/version.json`, {}, 6000);
+        if (vr.data?.version) {
+          remoteVersion = String(vr.data.version);
+          gotVersion = true;
+        }
       } catch {}
+      // raw CDN 偶发 503 时的 GitHub Contents API 兜底
+      if (!gotVersion) {
+        try {
+          const cr = await fetchJsonWithTimeout(`${apiBase}/repos/${repo}/contents/version.json?ref=${remoteSha}`, {}, 6000);
+          if (cr.data?.content) {
+            const parsed = JSON.parse(Buffer.from(cr.data.content, 'base64').toString('utf8'));
+            if (parsed?.version) remoteVersion = String(parsed.version);
+          }
+        } catch {}
+      }
     }
 
     let upToDate = false;

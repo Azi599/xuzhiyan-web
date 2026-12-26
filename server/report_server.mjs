@@ -13,6 +13,8 @@ import {
   streamCustomLlm,
   testLlmConfig
 } from './llm_client.mjs';
+import { handleMcpHttp } from './mcp_http.mjs';
+import { DEFAULT_LOCAL_OWNER, createOrAppendSession } from './auth_store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, '..');
@@ -332,6 +334,7 @@ async function handleAskStream(req, res) {
   const chatMode = body.chat_mode !== false && body.mode !== 'deep';
   const history = Array.isArray(body.history) ? body.history.slice(-12) : [];
   const sessionSummary = String(body.session_summary || '').trim();
+  const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : null;
   const llmCfg = normalizeLlmConfig(body.llmConfig, true);
 
   res.writeHead(200, {
@@ -420,9 +423,23 @@ async function handleAskStream(req, res) {
       }
 
       if (!res.writableEnded) {
+        let savedSessionId = sessionId;
+        try {
+          const saved = createOrAppendSession({
+            ownerId: DEFAULT_LOCAL_OWNER,
+            sessionId: sessionId || undefined,
+            userMessage: query,
+            assistantMessage: replyText.trim(),
+            category: route.category,
+            subCategory: route.subCategory,
+            sessionSummary: cleanOut(official.sessionSummary || sessionSummary)
+          });
+          savedSessionId = saved?.id || savedSessionId;
+        } catch {}
         res.write(sseFrame('done', {
           reply: replyText.trim(),
           ...route,
+          sessionId: savedSessionId,
           sessionSummary: cleanOut(official.sessionSummary || sessionSummary),
           retrievalSource: metaPayload.retrievalSource
         }));
@@ -586,9 +603,23 @@ ${evidenceBlock || '- 起点 W：选择去爱（自由选择与边界）'}`;
     }
 
     if (!res.writableEnded) {
+      let savedSessionId = sessionId;
+      try {
+        const saved = createOrAppendSession({
+          ownerId: DEFAULT_LOCAL_OWNER,
+          sessionId: sessionId || undefined,
+          userMessage: query,
+          assistantMessage: reply.trim(),
+          category: finalRoute.category,
+          subCategory: finalRoute.subCategory,
+          sessionSummary: outSummary
+        });
+        savedSessionId = saved?.id || savedSessionId;
+      } catch {}
       res.write(sseFrame('done', {
         reply: reply.trim(),
         ...finalRoute,
+        sessionId: savedSessionId,
         sessionSummary: outSummary,
         retrievalSource: metaPayload.retrievalSource
       }));
@@ -614,6 +645,10 @@ const server = http.createServer(async (req, res) => {
   const pathname = parsedUrl.pathname;
 
   try {
+    if (await handleMcpHttp(req, res, parsedUrl, { readJsonBody, sendJson })) {
+      return;
+    }
+
     if (req.method === 'GET' && pathname === '/api/health') {
       const [kb, advisorBackend] = await Promise.all([
         getKnowledgeIndex(),
@@ -656,7 +691,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && pathname === '/api/reports') {
-      return sendJson(res, 200, { ok: true, items: listJobs() });
+      return sendJson(res, 200, { ok: true, items: listJobs(DEFAULT_LOCAL_OWNER) });
     }
 
     if (req.method === 'POST' && pathname === '/api/reports') {
@@ -665,7 +700,8 @@ const server = http.createServer(async (req, res) => {
         context: body.context,
         focusQuestions: body.focusQuestions,
         depth: body.depth,
-        llmConfig: body.llmConfig
+        llmConfig: body.llmConfig,
+        ownerId: DEFAULT_LOCAL_OWNER
       });
       return sendJson(res, 202, {
         ok: true,

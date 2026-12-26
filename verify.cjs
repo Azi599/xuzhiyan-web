@@ -11,6 +11,7 @@ const CHECK_FILES = [
   'graph_kernel_loader.js', 'version.json', 'README.md',
   'server/kb_index.mjs', 'server/analyzer.mjs', 'server/report_server.mjs',
   'server/mcp_server.mjs', 'server/auto_update.mjs', 'server/llm_client.mjs',
+  'server/auth_store.mjs', 'server/mcp_core.mjs', 'server/mcp_http.mjs',
   'server/xzy_advisor_bridge.py',
   'server/skill/xuzhiyan-relation-intake/SKILL.md'
 ];
@@ -429,12 +430,12 @@ function testMcpServerStdio() {
           try {
             assert.equal(responses[0].result?.serverInfo?.name, 'xuzhiyan-relation-mcp');
             const tools = responses[1].result?.tools || [];
-            assert.equal(tools.length, 4, `expected 4 MCP tools, got ${tools.length}`);
+            assert.equal(tools.length, 7, `expected 7 MCP tools, got ${tools.length}`);
             const tracePayload = JSON.parse(responses[2].result.content[0].text);
             assert.equal(tracePayload.usedWasm, true, 'MCP trace tool should use Blood WASM');
             assert.equal(tracePayload.graphScale.nodes, 5043);
             assert.equal(tracePayload.graphScale.edges, 16637);
-            console.log(`PASS 5/5: MCP Server stdio(4 工具 / Blood WASM 实时溯源 ${tracePayload.matchedClaims.length} 命题 + ${tracePayload.matchedAxiomNodes.length} 节点)`);
+            console.log(`PASS 5/8: MCP Server stdio(7 工具 / Blood WASM 实时溯源 ${tracePayload.matchedClaims.length} 命题 + ${tracePayload.matchedAxiomNodes.length} 节点)`);
             resolve();
           } catch (err) {
             reject(err);
@@ -664,6 +665,147 @@ async function testLlmClientOffline() {
   console.log('PASS 7/7: 统一接口与多协议门禁(默认官方/历史清洗/4协议补全/鉴权/请求头与Body自由覆盖)');
 }
 
+async function testRemoteMcpMultiTenant() {
+  const http = require('node:http');
+  const os = require('node:os');
+  const { pathToFileURL } = require('node:url');
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xzy-mcp-mt-'));
+  const prevRoot = process.env.XZY_DATA_ROOT;
+  process.env.XZY_DATA_ROOT = tmpRoot;
+  let server = null;
+  try {
+    const { handleMcpHttp } = await import(pathToFileURL(path.join(ROOT, 'server', 'mcp_http.mjs')).href);
+    const { createOrAppendSession } = await import(pathToFileURL(path.join(ROOT, 'server', 'auth_store.mjs')).href);
+
+    const readJsonBody = req => new Promise((resolve, reject) => {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        try { const raw = Buffer.concat(chunks).toString('utf8'); resolve(raw ? JSON.parse(raw) : {}); } catch (e) { reject(e); }
+      });
+      req.on('error', reject);
+    });
+    const sendJson = (res, code, obj) => {
+      res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(obj));
+    };
+
+    server = http.createServer(async (req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      if (await handleMcpHttp(req, res, u, { readJsonBody, sendJson })) return;
+      sendJson(res, 404, { ok: false });
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+
+    // 1. OAuth 发现端点
+    const well = await fetch(`${base}/.well-known/oauth-protected-resource`);
+    assert.equal(well.status, 200, 'oauth metadata must return 200');
+    const meta = await well.json();
+    assert.ok(Array.isArray(meta.scopes_supported) && meta.scopes_supported.includes('sessions:read'));
+
+    // 2. 无令牌调用 /mcp 必须 401
+    const unauth = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
+    });
+    assert.equal(unauth.status, 401, 'unauthenticated /mcp must return 401');
+    assert.ok((unauth.headers.get('www-authenticate') || '').toLowerCase().includes('bearer'));
+
+    // 3. 签发 alice 与 bob 两张独立令牌
+    const tA = await (await fetch(`${base}/api/mcp/tokens`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: 'alice', label: 'alice-ai' })
+    })).json();
+    const tB = await (await fetch(`${base}/api/mcp/tokens`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: 'bob', label: 'bob-ai' })
+    })).json();
+    assert.ok(tA.token && tB.token && tA.token !== tB.token);
+
+    // 4. alice 初始化 + 列出 7 个工具
+    const initRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${tA.token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'qa', version: '1.0' } } })
+    });
+    assert.equal(initRes.status, 200);
+    const mcpSid = initRes.headers.get('mcp-session-id');
+    assert.ok(mcpSid, 'initialize must return Mcp-Session-Id');
+
+    const listRes = await (await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${tA.token}`, 'Mcp-Session-Id': mcpSid },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
+    })).json();
+    assert.equal(listRes.result?.tools?.length, 7, 'remote /mcp must expose 7 tools');
+
+    // 5. 写入 alice 的私人会话与报告文件
+    const aliceSess = createOrAppendSession({
+      ownerId: 'alice',
+      sessionId: 'sess_alice_secret',
+      userMessage: 'alice private question',
+      assistantMessage: 'alice private answer'
+    });
+    const rDir = path.join(tmpRoot, 'reports');
+    fs.mkdirSync(rDir, { recursive: true });
+    fs.writeFileSync(path.join(rDir, 'r_alice_001.json'), JSON.stringify({
+      id: 'r_alice_001', ownerId: 'alice', title: 'secret', status: 'completed', progress: 100, stages: [], breaches: [], markdownReport: 'secret md'
+    }));
+
+    // 6. 跨租户越权测试：bob 不得复用 alice 的 Mcp-Session-Id
+    const hijack = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${tB.token}`, 'Mcp-Session-Id': mcpSid },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/list' })
+    });
+    assert.equal(hijack.status, 403, 'bob must not hijack alice Mcp-Session-Id');
+
+    // 7. bob 尝试枚举读取 alice 的会话和报告 -> 全部 -32003 拦截
+    const bobReadSess = await (await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${tB.token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'xuzhiyan_read_session', arguments: { sessionId: aliceSess.id } } })
+    })).json();
+    assert.equal(bobReadSess.error?.code, -32003, 'bob reading alice session must fail with -32003');
+
+    const bobReadRep = await (await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${tB.token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'xuzhiyan_get_analysis_report', arguments: { jobId: 'r_alice_001' } } })
+    })).json();
+    assert.equal(bobReadRep.error?.code, -32003, 'bob reading alice report must fail with -32003');
+
+    const bobList = await (await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${tB.token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'xuzhiyan_list_sessions', arguments: {} } })
+    })).json();
+    const bobSessions = JSON.parse(bobList.result.content[0].text);
+    assert.equal(bobSessions.items?.length ?? bobSessions.length, 0, 'bob must see zero sessions');
+
+    // 8. alice 本人读取自己的会话正常成功
+    const aliceRead = await (await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${tA.token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 13, method: 'tools/call', params: { name: 'xuzhiyan_read_session', arguments: { sessionId: aliceSess.id } } })
+    })).json();
+    assert.ok(aliceRead.result?.content?.[0]?.text.includes('alice private answer'), 'alice must read own session');
+
+    console.log('PASS 8/8: 远程多租户 Streamable HTTP MCP(401鉴权/OAuth发现/7工具/防会话劫持/防跨租户越权读写)');
+  } finally {
+    if (server) await new Promise(r => server.close(r));
+    if (prevRoot === undefined) delete process.env.XZY_DATA_ROOT;
+    else process.env.XZY_DATA_ROOT = prevRoot;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
 async function testRealBackendLive() {
   const http = require('node:http');
   const BASE = 'http://127.0.0.1:18790';
@@ -725,10 +867,11 @@ async function testRealBackendLive() {
   await testMcpServerStdio();
   await testAutoUpdaterOffline();
   await testLlmClientOffline();
+  await testRemoteMcpMultiTenant();
   if (process.argv.includes('--live')) {
     await testRealBackendLive();
   }
-  console.log(process.argv.includes('--live') ? 'ALL 8 VERIFY GATES PASSED' : 'ALL 7 VERIFY GATES PASSED');
+  console.log(process.argv.includes('--live') ? 'ALL 9 VERIFY GATES PASSED' : 'ALL 8 VERIFY GATES PASSED');
 })().catch(err => {
   console.error('VERIFY FAILED:', err);
   process.exit(1);

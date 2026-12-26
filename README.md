@@ -18,9 +18,10 @@
 - **后台深度关系脉络分析（长任务 + SSE）**
   - 支持「快速梳理 / 深度溯源」两档，按 4 个阶段持续推进：**事实与破口拆解 → 迭代公理库溯源 → 长期隐患脉络织网 → 解读报告与 AI 交接包成稿**。
   - 报告持久化在本地 `data/reports/`（不入 Git），点击任意破口卡片即可在星图上点亮对应的因果脉络。
-- **MCP Server + 配套 Skill**
-  - 标准 JSON-RPC 2.0 stdio MCP 服务：`server/mcp_server.mjs`（零额外依赖）。
-  - 暴露 4 个工具：`xuzhiyan_submit_relation_analysis`、`xuzhiyan_get_analysis_status`、`xuzhiyan_get_analysis_report`、`xuzhiyan_trace_axioms`。
+- **远程多租户 MCP + 配套 Skill**
+  - 原生提供 **Streamable HTTP `/mcp`**（Bearer 令牌鉴权、工具级作用域、OAuth 发现端点 `/.well-known/oauth-protected-resource` 与跨用户所有权强守卫），任何远程或个人 AI 助理都能安全代表特定用户咨询、读取其本人历史会话、提交与读取深度报告。
+  - 同时保留 `server/mcp_server.mjs`（支持本地直连或透传远端 `XZY_MCP_REMOTE_URL` + `XZY_MCP_TOKEN`）。
+  - 暴露 7 个工具：`xuzhiyan_ask`、`xuzhiyan_list_sessions`、`xuzhiyan_read_session`、`xuzhiyan_submit_relation_analysis`、`xuzhiyan_get_analysis_status`、`xuzhiyan_get_analysis_report`、`xuzhiyan_trace_axioms`。
   - 配套 Skill：`server/skill/xuzhiyan-relation-intake/SKILL.md`。
 - **运行自动更新**
   - 每次启动本地服务或 MCP 时，后台自动静默检查 GitHub 最新版本并更新（零阻塞，1 小时缓存，排他锁防并发，WASM 魔数与核心文件校验，保护本地 `data/`、`.env` 与未提交的 Git 修改）。
@@ -88,18 +89,31 @@
   XZY_NO_AUTO_UPDATE=1 node server/report_server.mjs
   ```
 
-## 接入 MCP（Claude / Codex / 其他支持 MCP 的客户端）
+## 接入 MCP（远程 Streamable HTTP 推荐 / 也支持 stdio 桥接）
 
-```json
-{
-  "mcpServers": {
-    "xuzhiyan": {
-      "command": "node",
-      "args": ["<path-to-xuzhiyan-web>/server/mcp_server.mjs"]
+- **远程 MCP 端点**：`http://<your-host>:18790/mcp`（须携带 `Authorization: Bearer <用户令牌>`，自动发现元数据位于 `/.well-known/oauth-protected-resource`）。
+- **本机签发用户令牌**（仅限本机 `127.0.0.1` 或携带 `XZY_MCP_ADMIN_SECRET` 管理密钥）：
+  ```bash
+  curl -X POST http://127.0.0.1:18790/api/mcp/tokens \
+    -H "Content-Type: application/json" \
+    -d '{"userId":"alice","label":"my-assistant"}'
+  ```
+  令牌明文仅在签发时返回一次，服务端仅保存 SHA-256 哈希；每位用户的会话与报告严格隔离，禁止跨用户读取。
+- **如客户端仅支持 stdio**，可用透明桥接连向远端 `/mcp`（自动更新仅在服务端启动与 CLI 命令下运行）：
+  ```json
+  {
+    "mcpServers": {
+      "xuzhiyan": {
+        "command": "node",
+        "args": ["<path-to-xuzhiyan-web>/server/mcp_server.mjs"],
+        "env": {
+          "XZY_MCP_REMOTE_URL": "https://<your-host>/mcp",
+          "XZY_MCP_TOKEN": "<你的用户令牌>"
+        }
+      }
     }
   }
-}
-```
+  ```
 
 ## 目录结构
 

@@ -76,7 +76,27 @@ const jobLlmConfigs = new Map(); // jobId -> 规范化内存态 LLM 配置（任
 function reportFile(id) {
   const safe = String(id || '').replace(/[^a-zA-Z0-9_-]/g, '');
   if (!safe) throw new Error('Invalid report ID');
-  return path.join(REPORTS_DIR, `${safe}.json`);
+  const dataRoot = process.env.XZY_DATA_ROOT ? path.resolve(process.env.XZY_DATA_ROOT) : path.join(WEB_ROOT, 'data');
+  const dir = path.join(dataRoot, 'reports');
+  fs.mkdirSync(dir, { recursive: true });
+  return path.join(dir, `${safe}.json`);
+}
+
+function getReportsDir() {
+  const dataRoot = process.env.XZY_DATA_ROOT ? path.resolve(process.env.XZY_DATA_ROOT) : path.join(WEB_ROOT, 'data');
+  return path.join(dataRoot, 'reports');
+}
+
+export function requireReportOwner(job, ownerId) {
+  const expected = String(ownerId || '').trim();
+  const actual = String(job?.ownerId || 'local').trim();
+  if (!job || !expected || actual !== expected) {
+    const err = new Error('无权访问该分析报告');
+    err.code = -32003;
+    err.httpStatus = 403;
+    throw err;
+  }
+  return job;
 }
 
 function saveJob(job) {
@@ -116,13 +136,16 @@ export function loadJob(jobId) {
   }
 }
 
-export function listJobs() {
-  if (!fs.existsSync(REPORTS_DIR)) return [];
+export function listJobs(ownerId = null) {
+  const dir = getReportsDir();
+  if (!fs.existsSync(dir)) return [];
   const items = [];
-  for (const name of fs.readdirSync(REPORTS_DIR)) {
+  for (const name of fs.readdirSync(dir)) {
     if (!name.endsWith('.json')) continue;
     try {
-      const job = JSON.parse(fs.readFileSync(path.join(REPORTS_DIR, name), 'utf8'));
+      const job = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+      const jobOwner = String(job.ownerId || 'local');
+      if (ownerId && jobOwner !== String(ownerId)) continue;
       items.push({
         id: job.id,
         title: job.title || '关系脉络分析',
@@ -442,14 +465,16 @@ async function runPipeline(jobId) {
   }
 }
 
-export function createReportJob({ context, focusQuestions = [], depth = 'deep', llmConfig = null }) {
+export function createReportJob({ context, focusQuestions = [], depth = 'deep', llmConfig = null, ownerId = 'local' }) {
   const cleanContext = String(context || '').trim();
   if (!cleanContext) throw new Error('请先提供客观事实描述与关系上下文');
   if (cleanContext.length > 40000) throw new Error('上下文长度超过 40,000 字符上限');
   const normDepth = depth === 'quick' ? 'quick' : 'deep';
+  const safeOwner = String(ownerId || 'local').replace(/[^a-zA-Z0-9_-]/g, '') || 'local';
   const id = `r_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
   const job = {
     id,
+    ownerId: safeOwner,
     title: sanitizeOut(cleanContext.slice(0, 18).replace(/\s+/g, ' ')) + '…',
     status: 'queued',
     depth: normDepth,
