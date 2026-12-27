@@ -1,3 +1,4 @@
+import { processAlive, operationKey, fingerprint, checkOperation, problem, auditFailure } from './store_io.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -25,7 +26,39 @@ const HASH_PATTERN = /^[a-f0-9]{64}$/;
 const TOKEN_PATTERN = /^[A-Za-z0-9._~+/-]+=*$/;
 const LOCK_TIMEOUT_MS = 5000;
 const LOCK_RETRY_MS = 20;
+const STALE_LOCK_MS = 30_000;
 const NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
+
+function isProcessAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+function renameWithRetry(src, dest) {
+  const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.renameSync(src, dest);
+      return;
+    } catch (error) {
+      if (
+        attempt < 4 &&
+        (error?.code === 'EPERM' || error?.code === 'EBUSY' || error?.code === 'EACCES')
+      ) {
+        Atomics.wait(waitBuffer, 0, 0, 15 * (attempt + 1));
+        continue;
+      }
+      throw error;
+    }
+  }
+}
 
 export class AuthError extends Error {
   constructor(code = -32003, httpStatus = 403, message = '无权访问') {
@@ -295,7 +328,7 @@ function atomicWriteJson(file, value) {
     fs.closeSync(fd);
     fd = undefined;
 
-    fs.renameSync(temporaryFile, file);
+    renameWithRetry(temporaryFile, file);
     renamed = true;
 
     syncDirectory(directory);
@@ -338,6 +371,29 @@ function withFileLock(file, operation) {
 
       if (stat) {
         assertRegularFile(stat);
+
+        if (Date.now() - stat.mtimeMs > STALE_LOCK_MS) {
+          let reclaim = true;
+          try {
+            const meta = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+            if (meta && Number.isSafeInteger(meta.pid) && isProcessAlive(meta.pid)) {
+              reclaim = false;
+            }
+          } catch {
+            // 损坏的陈旧锁允许回收
+          }
+
+          if (reclaim) {
+            const tomb = `${lockFile}.stale.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+            try {
+              fs.renameSync(lockFile, tomb);
+              removeIfExists(tomb);
+              continue;
+            } catch {
+              // 其他进程已先行回收或刚重建新锁
+            }
+          }
+        }
       }
 
       if (process.hrtime.bigint() >= deadline) {
@@ -370,6 +426,48 @@ function withFileLock(file, operation) {
   }
 }
 
+function normalizeExpiresAt({ expiresAt, ttlSeconds, ttlMs } = {}) {
+  let candidate = null;
+  if (expiresAt !== undefined && expiresAt !== null && expiresAt !== '') {
+    const ms = typeof expiresAt === 'number' ? expiresAt : Date.parse(String(expiresAt));
+    if (!Number.isFinite(ms)) {
+      throw new AuthError(-32003, 400, '无效过期时间');
+    }
+    candidate = ms;
+  } else if (ttlMs !== undefined && ttlMs !== null) {
+    if (!Number.isFinite(Number(ttlMs)) || Number(ttlMs) <= 0) {
+      throw new AuthError(-32003, 400, '无效过期时间');
+    }
+    candidate = Date.now() + Number(ttlMs);
+  } else if (ttlSeconds !== undefined && ttlSeconds !== null) {
+    if (!Number.isFinite(Number(ttlSeconds)) || Number(ttlSeconds) <= 0) {
+      throw new AuthError(-32003, 400, '无效过期时间');
+    }
+    candidate = Date.now() + Number(ttlSeconds) * 1000;
+  } else {
+    const defaultTtl = Number(process.env.XZY_MCP_DEFAULT_TOKEN_TTL_SECONDS || 0);
+    if (Number.isFinite(defaultTtl) && defaultTtl > 0) {
+      candidate = Date.now() + defaultTtl * 1000;
+    }
+  }
+
+  if (candidate === null) {
+    return null;
+  }
+  if (candidate <= Date.now()) {
+    throw new AuthError(-32003, 400, '过期时间必须晚于当前时间');
+  }
+  return new Date(candidate).toISOString();
+}
+
+function isRecordExpired(record) {
+  if (!record?.expiresAt) {
+    return false;
+  }
+  const ms = Date.parse(record.expiresAt);
+  return !Number.isFinite(ms) || ms <= Date.now();
+}
+
 function validateTokenRecord(record) {
   if (
     !isRecord(record) ||
@@ -384,6 +482,14 @@ function validateTokenRecord(record) {
     throw new Error('令牌存储数据格式无效');
   }
 
+  if (
+    record.expiresAt !== undefined &&
+    record.expiresAt !== null &&
+    (typeof record.expiresAt !== 'string' || !Number.isFinite(Date.parse(record.expiresAt)))
+  ) {
+    throw new Error('令牌存储数据格式无效');
+  }
+
   return {
     id: record.id,
     tokenHash: record.tokenHash,
@@ -391,7 +497,9 @@ function validateTokenRecord(record) {
     label: normalizeLabel(record.label),
     scopes: normalizeScopes(record.scopes),
     createdAt: record.createdAt,
+    expiresAt: record.expiresAt ?? null,
     revoked: record.revoked,
+    issueKey: typeof record.issueKey==='string'?record.issueKey:'',
   };
 }
 
@@ -431,16 +539,25 @@ export function issueToken({
   userId,
   label = '',
   scopes = ALL_SCOPES,
+  expiresAt,
+  ttlSeconds,
+  ttlMs,
+  operationId,
 } = {}) {
   const owner = sanitizeOwnerId(userId);
   const tokenLabel = normalizeLabel(label);
   const tokenScopes = normalizeScopes(scopes);
+  const normalizedExpiresAt = normalizeExpiresAt({ expiresAt, ttlSeconds, ttlMs });
 
   assertDirectory(DATA_ROOT, true);
 
   return withFileLock(TOKENS_FILE, () => {
     const records = readTokenRecords();
 
+    const issueKey=operationKey(operationId);
+    if(issueKey && records.some(r=>r.userId===owner && r.issueKey===issueKey)){
+      throw problem('该操作已签发，请核对列表后再决定是否重新签发');
+    }
     let id;
     let token;
     let tokenHash;
@@ -456,15 +573,19 @@ export function issueToken({
 
     const createdAt = new Date().toISOString();
 
-    records.push({
+    const record = {
       id,
       tokenHash,
+      issueKey,
       userId: owner,
       label: tokenLabel,
       scopes: tokenScopes,
       createdAt,
+      expiresAt: normalizedExpiresAt,
       revoked: false,
-    });
+    };
+
+    records.push(record);
 
     atomicWriteJson(TOKENS_FILE, records);
 
@@ -475,6 +596,7 @@ export function issueToken({
       label: tokenLabel,
       scopes: [...tokenScopes],
       createdAt,
+      expiresAt: normalizedExpiresAt,
     };
   });
 }
@@ -486,6 +608,7 @@ export function listTokens() {
     label: record.label,
     scopes: [...record.scopes],
     createdAt: record.createdAt,
+    expiresAt: record.expiresAt ?? null,
     revoked: record.revoked,
   }));
 }
@@ -546,6 +669,14 @@ function normalizeStaticToken(token, configuration) {
     throw new Error('静态令牌吊销状态无效');
   }
 
+  let expiresAt = null;
+  if (config.expiresAt !== undefined && config.expiresAt !== null) {
+    if (typeof config.expiresAt !== 'string' || !Number.isFinite(Date.parse(config.expiresAt))) {
+      throw new Error('静态令牌过期时间无效');
+    }
+    expiresAt = config.expiresAt;
+  }
+
   const id =
     config.id === undefined
       ? `static_${tokenHash.slice(0, 24)}`
@@ -561,6 +692,7 @@ function normalizeStaticToken(token, configuration) {
     userId,
     label,
     scopes,
+    expiresAt,
     revoked: config.revoked === true,
   };
 }
@@ -674,7 +806,7 @@ export function authenticateBearer(authHeader) {
     }
   }
 
-  if (matchCount !== 1 || revoked || !matchedRecord) {
+  if (matchCount !== 1 || revoked || !matchedRecord || isRecordExpired(matchedRecord)) {
     return null;
   }
 
@@ -683,8 +815,25 @@ export function authenticateBearer(authHeader) {
     scopes: [...matchedRecord.scopes],
     tokenId: matchedRecord.id,
     label: matchedRecord.label,
+    expiresAt: matchedRecord.expiresAt ?? null,
     source,
   };
+}
+
+export function isTokenActive(tokenId, source) {
+  if (typeof tokenId !== 'string' || !ID_PATTERN.test(tokenId)) {
+    return false;
+  }
+  try {
+    const records = source === 'static' ? readStaticTokens() : readTokenRecords();
+    const rec = records.find((entry) => entry.id === tokenId);
+    if (!rec || rec.revoked || isRecordExpired(rec)) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function hasScope(auth, scope) {
@@ -762,6 +911,7 @@ function validateSessionData(data, ownerId, sessionId) {
     subCategory: data.subCategory,
     sessionSummary: data.sessionSummary,
     messages: data.messages,
+    receipts: Array.isArray(data.receipts)?data.receipts:[],
     createdAt: data.createdAt,
     updatedAt: data.updatedAt,
   };
@@ -796,6 +946,7 @@ export function createOrAppendSession({
   sessionId,
   userMessage,
   assistantMessage,
+  reservation,
   title,
   category,
   subCategory,
@@ -811,6 +962,7 @@ export function createOrAppendSession({
   const userContent = normalizeSessionText(userMessage);
   const assistantContent = normalizeSessionText(assistantMessage);
 
+  if (!userContent.trim() || !assistantContent.trim()) throw problem('本轮回答不完整，未保存',502,-32010);
   const directory = getOwnerDirectory(owner, true);
 
   for (;;) {
@@ -819,6 +971,12 @@ export function createOrAppendSession({
     const result = withFileLock(file, () => {
       const existing = readSessionFile(file, owner, id);
 
+      const lease=readJsonFile(file+'.turn');
+      if (reservation) {
+        if (lease?.nonce!==reservation.nonce || (existing?.messages.length||0)!==reservation.expected) {
+          throw problem('对话已经更新，未覆盖已有内容');
+        }
+      } else if (lease && processAlive(lease.pid)) throw problem('上一条还在处理中，请稍候');
       if (automaticId && existing) {
         return null;
       }
@@ -866,12 +1024,13 @@ export function createOrAppendSession({
           existing?.sessionSummary ?? '',
         ),
         messages,
+        receipts:[...(existing?.receipts||[]),...(reservation?.receipt?[reservation.receipt]:[])],
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
       };
 
       atomicWriteJson(file, session);
-
+      delete session.receipts;
       return session;
     });
 
@@ -929,7 +1088,16 @@ export function listUserSessions(ownerId, limit = 30) {
     }
 
     const file = getSessionFile(directory, id);
-    const data = readSessionFile(file, owner, id);
+    let data;
+    try {
+      data = readSessionFile(file, owner, id);
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        auditFailure('session.unreadable',error);
+        continue;
+      }
+      throw error;
+    }
 
     if (!data) {
       continue;
@@ -977,6 +1145,52 @@ export function readUserSession(ownerId, sessionId) {
   }
 
   requireSessionOwner(session, owner);
-
+  delete session.receipts;
   return session;
 }
+
+// The session lock is held for a filesystem transition only. The claim is
+// reclaimable after a worker exits, and cannot be committed by a stale holder.
+export function beginSessionTurn({ ownerId,sessionId,operationId,query,intent,expectedMessages }) {
+  const owner=sanitizeOwnerId(ownerId);
+  const key=operationKey(operationId);
+  const digest=fingerprint(intent??[query]);
+  const id=sessionId?sanitizeSessionId(sessionId):(key?'s_'+fingerprint([owner,key]).slice(0,42):generateSessionId());
+  const file=getSessionFile(getOwnerDirectory(owner,true),id);
+  const lease=file+'.turn';
+  const nonce=crypto.randomUUID();
+  const start=withFileLock(file,()=>{
+    const session=readSessionFile(file,owner,id);
+    if(sessionId && !session) throw new AuthError(-32003,403,'无法读取这段对话');
+    const receipt=checkOperation(session?.receipts,key,digest);
+    if(receipt) return {replay:receipt.result};
+    const expected=session?.messages.length||0;
+    if (expectedMessages!==undefined && expectedMessages!==expected) throw problem('对话已更新，请重新打开');
+    const prior=readJsonFile(lease);
+    if (prior && processAlive(prior.pid) && Date.now()-prior.at<20*60*1000) throw problem('上一条还在处理中，请稍候');
+    atomicWriteJson(lease,{pid:process.pid,nonce,at:Date.now()});
+    return {session,expected};
+  });
+  if (start.replay) return {id,replay:start.replay,close(){}};
+  let closed=false;
+  return {
+    id,session:start.session,
+    commit(reply,fields,result){
+      if (closed) throw problem('这次回答已结束');
+      const saved={...result,sessionId:id};
+      createOrAppendSession({ownerId:owner,sessionId:id,userMessage:query,assistantMessage:reply,...fields,
+        reservation:{nonce,expected:start.expected,receipt:key?{key,digest,result:saved}:null}});
+      return saved;
+    },
+    close(){
+      if (closed) return;
+      closed=true;
+      try {
+        withFileLock(file,()=>{
+          if (readJsonFile(lease)?.nonce===nonce)removeIfExists(lease);
+        });
+      } catch(err){ auditFailure('session.release',err); }
+    }
+  };
+}
+

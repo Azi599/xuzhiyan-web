@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#05080f">
   <title>许知言 · 知识星图</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='7' fill='%2305080f'/%3E%3Cpath d='M5 6C7.5 13 20.5 15 23 22M23 6C20.5 13 7.5 15 5 22' stroke='%2367e8d8' stroke-width='1.8' stroke-linecap='round' fill='none'/%3E%3Cellipse cx='14' cy='6' rx='9' ry='2.2' stroke='%2367e8d8' stroke-width='1.6' fill='none'/%3E%3Cellipse cx='14' cy='22' rx='9' ry='2.2' stroke='%2367e8d8' stroke-width='1.6' fill='none'/%3E%3Ccircle cx='14' cy='14' r='2.4' fill='%23ffd98a'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body class="mode-stage workspace-live">
@@ -98,7 +99,7 @@
         </div>
       </div>
 
-      <div class="dock-scroll" id="chatMessages">
+      <div class="dock-scroll" id="chatMessages" aria-live="polite">
         <p id="chatEmptyHint" class="empty-hint">说说眼下的处境。</p>
       </div>
 
@@ -127,15 +128,22 @@
         </button>
       </div>
 
-      <div id="deepServiceStatus" class="service-status" data-state="checking" hidden></div>
+      <div id="deepServiceStatus" class="service-status" data-state="checking" role="status" aria-live="polite" hidden></div>
 
-      <div class="deep-tabs" role="tablist">
+      <div class="deep-tabs" role="tablist" aria-label="深度脉络视图">
         <button id="deepTabNew" class="active" role="tab" type="button" aria-selected="true">新建分析</button>
         <button id="deepTabList" role="tab" type="button" aria-selected="false">历史报告</button>
       </div>
 
       <div class="dock-scroll">
         <div id="deepNewPanel" class="deep-panel">
+          <div class="intent-pills" role="radiogroup" aria-label="分析场景">
+            <button class="intent-pill active" type="button" role="radio" aria-checked="true" data-mode="relationship">关系脉络</button>
+            <button class="intent-pill" type="button" role="radio" aria-checked="false" data-mode="conflict">冲突复盘</button>
+            <button class="intent-pill" type="button" role="radio" aria-checked="false" data-mode="decision">重大决策</button>
+            <button class="intent-pill" type="button" role="radio" aria-checked="false" data-mode="change">长期变化</button>
+          </div>
+
           <label class="field-label" for="deepContextInput">关系上下文</label>
           <textarea id="deepContextInput" rows="6" placeholder="粘贴事实经过与困惑…"></textarea>
 
@@ -151,7 +159,7 @@
 
           <button id="deepSubmitBtn" class="primary-button" type="button">开始分析</button>
 
-          <div id="deepProgressCard" class="progress-card" hidden>
+          <div id="deepProgressCard" class="progress-card" aria-live="polite" hidden>
             <div class="progress-head">
               <strong id="deepProgressTitle">正在整理关系脉络</strong>
               <span id="deepProgressPct">0%</span>
@@ -159,6 +167,9 @@
             <div id="deepProgressBar" class="progress-track"><span></span></div>
             <ol id="deepStageList" class="stage-list"></ol>
             <p id="deepLogText" class="log-text"></p>
+            <div id="deepProgressActions" class="progress-actions" hidden>
+              <button id="deepCancelBtn" class="ghost-pill progress-cancel-btn" type="button">取消分析</button>
+            </div>
           </div>
         </div>
 
@@ -262,7 +273,7 @@
           </details>
         </div>
 
-        <div id="apiTestStatus" class="api-status" hidden></div>
+        <div id="apiTestStatus" class="api-status" role="status" aria-live="polite" hidden></div>
       </div>
 
       <div class="modal-footer">

@@ -59,10 +59,14 @@ export function getKnowledgeIndex() {
       fs.existsSync(srcMapPath)
     );
 
+    const catalog=JSON.parse(fs.readFileSync(path.join(__dirname,'graph_catalog.json'),'utf8'));
+    if (catalog.schema!==1 || !catalog.publicNodes || !Array.isArray(catalog.claims)) {
+      throw new Error('知识目录版本不匹配');
+    }
     let nodes = [];
     const idToIdx = new Map();
     let validEdges = [];
-    let claims = [];
+    let claims = catalog.claims.map(c=>({...c,searchBlob:[c.id,c.label,c.statement,c.category,c.method,c.counter].join(' ').toLowerCase()}));
     let domains = [];
 
     if (hasExternalDb) {
@@ -100,6 +104,7 @@ export function getKnowledgeIndex() {
         const n = rawNodes[i];
         const id = n.id;
         const isNonPublic = (
+          !Object.hasOwn(catalog.publicNodes,id) ||
           (n.type === '文章' && n.source && !pubZIds.has(n.source)) ||
           String(id).includes('articles_sw_') ||
           String(n.title || '').includes('articles_sw_')
@@ -153,13 +158,13 @@ export function getKnowledgeIndex() {
     } else {
       // 便携独立模式：直接从仓库自带 graph_data.js 加载全量 5,043 节点 / 16,637 关系与命题
       const box = { window: {} };
-      vm.runInNewContext(fs.readFileSync(path.join(WEB_ROOT, 'graph_data.js'), 'utf8'), box);
+      vm.runInNewContext(fs.readFileSync(path.join(WEB_ROOT, 'graph_data.js'), 'utf8'), box, { timeout: 10000 });
       const gd = box.window.XZY_GRAPH_DATA || {};
       const meta = gd.meta || {};
       const layers = (meta.layers || []).map(l => l.key);
       const types = meta.types || [];
       domains = (meta.domains || []).map(d => d.id);
-      const domainNames = (meta.domains || []).map(d => d.title);
+
       const rawNodes = gd.nodes || [];
       const packedLinks = gd.links || [];
 
@@ -168,12 +173,15 @@ export function getKnowledgeIndex() {
         const id = String(arr[0] || `N${i}`);
         const layer = layers[arr[1]] || 'situ';
         const type = types[arr[2]] || '推论';
-        const isPublic = Boolean(arr[3]);
-        const uses = Number(arr[4] || 0);
-        const domIdx = Number(arr[9]);
-        const domain = domainNames[domIdx] || '';
-        const title = isPublic ? sanitizeText(arr[8] || id) : '研读节点';
-        const searchBlob = `${id} ${title} ${domain} ${layer} ${type}`.toLowerCase();
+        const approved = Object.hasOwn(catalog.publicNodes,id) ? catalog.publicNodes[id] : null;
+        if (!approved || approved[1]!==arr[3] || approved[2]!==arr[4] || idToIdx.has(id)) {
+          throw new Error('星图与公开目录不一致');
+        }
+        const [domainId,uses,reach]=approved;
+        const domain=DOMAIN_LABELS[domainId] || '';
+        const title=sanitizeText(arr[8] || id);
+        const claim=Object.hasOwn(gd.claims||{},id) ? sanitizeText(gd.claims[id]) : '';
+        const searchBlob=[id,title,claim,domain,layer,type].join(' ').toLowerCase();
         idToIdx.set(id, i);
         nodes.push({
           idx: i,
@@ -181,13 +189,13 @@ export function getKnowledgeIndex() {
           layer,
           type,
           uses,
-          reach: 0,
+          reach,
           domain,
           title,
-          claim: isPublic ? title : '',
+          claim,
           scope: '',
           limit: '',
-          isPublic,
+          isPublic: true,
           searchBlob
         });
       }
@@ -199,36 +207,7 @@ export function getKnowledgeIndex() {
         validEdges.push([si, ti, String(packedLinks[i + 2] ?? '')]);
       }
 
-      const rawClaims = Array.isArray(gd.claims) ? gd.claims : [];
-      claims = rawClaims.map(c => {
-        if (Array.isArray(c)) {
-          const id = String(c[0] || '');
-          const label = sanitizeText(c[1] || '');
-          const statement = sanitizeText(c[2] || '');
-          return {
-            id,
-            label,
-            statement,
-            scope: '',
-            method: '',
-            counter: '',
-            category: '',
-            sub: '',
-            searchBlob: `${id} ${label} ${statement}`.toLowerCase()
-          };
-        }
-        return {
-          id: String(c.id || ''),
-          label: sanitizeText(c.label || ''),
-          statement: sanitizeText(c.statement || ''),
-          scope: sanitizeText(c.scope || ''),
-          method: sanitizeText(c.method || ''),
-          counter: sanitizeText(c.counter || ''),
-          category: sanitizeText(c.category || ''),
-          sub: sanitizeText(c.sub || ''),
-          searchBlob: `${c.id || ''} ${c.label || ''} ${c.statement || ''} ${c.method || ''} ${c.counter || ''} ${c.category || ''}`.toLowerCase()
-        };
-      });
+      if(nodes.length!==Object.keys(catalog.publicNodes).length) throw new Error('知识节点数量不匹配');
     }
 
     // 构建全量双向 CSR 邻接表（覆盖全部 16,637 条关系边）
@@ -258,7 +237,7 @@ export function getKnowledgeIndex() {
       const terms = tokenizeQuery(query);
       const nodeScores = [];
       for (const n of nodes) {
-        if (!n.isPublic || (!n.claim && n.layer !== 'centre')) continue;
+        if (!n.isPublic || (!n.title && !n.claim)) continue;
         let score = 0;
         for (const t of terms) {
           if (n.searchBlob.includes(t)) {
@@ -317,7 +296,7 @@ export function getKnowledgeIndex() {
       const q = new Uint32Array(N);
       let head = 0, tail = 0, visited = 0;
       for (const u of seedArr) {
-        if (u < N && dist[u] < 0 && visited < maxVisited) {
+        if (u >= 0 && u < N && dist[u] < 0 && visited < maxVisited) {
           dist[u] = 0;
           q[tail++] = u;
           visited++;
@@ -396,6 +375,8 @@ export function getKnowledgeIndex() {
         nodeCount: N,
         edgeCount: validEdges.length,
         claimCount: claims.length,
+        nodeTextCount: nodes.filter(n=>n.isPublic&&n.claim).length,
+        edition:catalog.edition,
         wasmReady: Boolean(kernel && kernel.ready),
         domains: domains.map(d => DOMAIN_LABELS[d] || d)
       },
@@ -406,6 +387,9 @@ export function getKnowledgeIndex() {
         return idx === undefined ? null : nodes[idx];
       }
     };
-  })();
+  })().catch(err => {
+    cachedPromise = null;
+    throw err;
+  });
   return cachedPromise;
 }

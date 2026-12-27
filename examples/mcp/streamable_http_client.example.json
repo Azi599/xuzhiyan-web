@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "xuzhiyan": {
+      "transport": "streamable-http",
+      "url": "https://your-host.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_MCP_TOKEN>"
+      }
+    }
+  }
+}

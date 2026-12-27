@@ -50,12 +50,15 @@
       ...(cfg && typeof cfg === 'object' ? cfg : {}),
       provider: cfg?.provider === 'custom' ? 'custom' : 'official'
     };
+    let stored=false;
     try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(API_CONFIG_STORAGE_KEY, JSON.stringify(apiConfig));
-      }
+      const raw=JSON.stringify(apiConfig);
+      localStorage.setItem(API_CONFIG_STORAGE_KEY,raw);
+      stored=localStorage.getItem(API_CONFIG_STORAGE_KEY)===raw;
     } catch {}
     syncApiButtonIndicator();
+    syncSupportedModes();
+    return stored;
   }
 
   function buildPayloadLlmConfig() {
@@ -135,22 +138,59 @@
   // 应用状态（必须在创建引擎前初始化，避免 resize 回调触发 TDZ）
   let viewMode = 'stage';      // 'stage' | 'chat' | 'deep'
   let workspace = 'live';      // 'live' | 'deep'
+  const ANALYSIS_MODE_LABELS = {
+    relationship: '关系脉络',
+    conflict: '冲突复盘',
+    decision: '重大决策',
+    change: '长期变化'
+  };
+  const DEFAULT_HIGH_SAFETY_NOTICE = '若当前面临身体伤害、人身威胁或强迫控制，请优先确保自身安全，联系可信任的亲友或专业支持；紧急情况请直接拨打 110 或当地急救电话。';
+  const DEFAULT_ATTENTION_SAFETY_NOTICE = '这段关系中出现了需要留意的边界压力信号，请先保留判断空间与关键记录，必要时寻求可靠支持。';
   let chatMode = true;         // true=简聊, false=深度
   let deepDepth = 'deep';      // 'quick' | 'deep'
+  let analysisMode = 'relationship'; // 'relationship' | 'conflict' | 'decision' | 'change'
   let autoRotate = !motionMedia.matches;
   let history = [];
+  let currentSessionId, confirmedMessages, activeRevision;
+  let officialModes=null;
+  function syncSupportedModes(){
+    const deepOnly=apiConfig.provider!=='custom' && officialModes?.includes('deep') && !officialModes.includes('chat');
+    for(const id of ['spotlightChatMode','chatModeChat']){
+      const el=$(id);
+      if(el)el.disabled=Boolean(deepOnly);
+    }
+    if (deepOnly) setMode(false);
+  }
   let sessionSummary = '';
   let activeStreamCtrl = null;
   let activeReportCtrl = null;
+  let activeReportJobId = null;
   let reportServiceOnline = false;
+  let reportServiceProbePromise = null;
   let currentReport = null;
   let followScroll = true;
+  let detailRequestSeq = 0;
+  let reportListSeq = 0;
+  let chatGen = 0;
+  let apiTestSeq = 0;
+  let activeDeleteReset = null;
+  let layoutResizeTimer = null;
+  let resizeObs = null;
+  let lastFocusedBeforeModal = null;
 
   let engine = null;
   if (typeof window.createKnowledgeGraphEngine === 'function' && canvas) {
     engine = window.createKnowledgeGraphEngine(canvas, data, {
       pixelRatioCap: 2,
-      getBottomInset: () => (viewMode === 'stage' ? 196 : 62),
+      getBottomInset: () => {
+        const isMobile = (window.innerWidth || 1280) <= 720;
+        if (isMobile && viewMode !== 'stage') return 64;
+        if (viewMode === 'stage') return isMobile ? 174 : 212;
+        return 66;
+      },
+      onContextRestored() {
+        invalidate();
+      },
       onWasmReady() {
         updateEngineBadge();
       }
@@ -167,6 +207,7 @@
   let lastClickDown = null;
   const pointers = new Map();
   let lastDragSample = null;
+  let multiTouchActive = false;
 
   function updateEngineBadge() {}
 
@@ -277,9 +318,18 @@
   function clearGraphHighlights() {
     hideTooltip();
     document.querySelectorAll('.breach-card.active').forEach(el => el.classList.remove('active'));
+    document.querySelectorAll('.focus-clear-btn').forEach(el => { el.hidden = true; });
     if (!engine) return;
     engine.setState({ highlightNodeIds: [], highlightEdges: [], activeDomain: null, dimAmbient: 1.0, coreEnergy: 1.0 });
     invalidate();
+  }
+
+  function syncAnalysisModeUI() {
+    document.querySelectorAll('.intent-pill').forEach(btn => {
+      const active = btn.dataset.mode === analysisMode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-checked', String(active));
+    });
   }
 
   function setAutoRotate(on) {
@@ -416,7 +466,11 @@
 
     hideTooltip();
     markResize();
-    setTimeout(markResize, 460);
+    if (layoutResizeTimer) clearTimeout(layoutResizeTimer);
+    layoutResizeTimer = setTimeout(() => {
+      layoutResizeTimer = null;
+      markResize();
+    }, 460);
   }
 
   function openChat() {
@@ -424,16 +478,26 @@
     viewMode = 'chat';
     applyLayoutClasses();
   }
+  function resetDeleteConfirm() {
+    if (typeof activeDeleteReset === 'function') {
+      activeDeleteReset();
+      activeDeleteReset = null;
+    }
+  }
+
   function closeChat() {
+    resetDeleteConfirm();
+    if (viewMode === 'deep') workspace = 'live';
     viewMode = 'stage';
     applyLayoutClasses();
   }
-  function switchWorkspace(target) {
+  function switchWorkspace(target, opts = {}) {
+    resetDeleteConfirm();
     if (target === 'deep') {
       workspace = 'deep';
       viewMode = 'deep';
       applyLayoutClasses();
-      checkReportService();
+      if (!opts.skipProbe) checkReportService();
       return;
     }
     workspace = 'live';
@@ -441,6 +505,7 @@
     applyLayoutClasses();
   }
   function setMode(isChat) {
+    if(isChat && apiConfig.provider!=='custom' && officialModes?.includes('deep') && !officialModes.includes('chat'))return;
     chatMode = Boolean(isChat);
     syncModeButtons();
   }
@@ -449,24 +514,28 @@
   async function checkLiveHealth() {
     if (!explicitApiOverride) {
       const localInfo = await probeReportUrl(REPORT_API);
-      if (localInfo && localInfo.chatReady) {
-        localChatReady = true;
+      if (localInfo) {
+        localChatReady = localInfo.chatReady===true;
+        officialModes=localInfo.terminalModes || null;
+        syncSupportedModes();
         API_BASE = `${REPORT_API}/api`;
         if (statusDot) {
-          statusDot.dataset.online = 'true';
-          statusDot.title = '在线';
+          statusDot.dataset.online = String(localChatReady);
+          statusDot.title = localChatReady?'在线':'回答服务暂不可用';
         }
         return;
       }
     }
     try {
       const res = await fetch(`${API_BASE}/health`, { headers: { Accept: 'application/json' } });
-      const ok = res.ok;
+      let ok = res.ok;
       if (ok) {
         try {
           const j = await res.json();
-          if (j && j.ok === false) throw new Error('not ok');
-        } catch {}
+          if (!j || j.ok===false || j.chatReady===false) ok=false;
+        } catch {
+          ok = false;
+        }
       }
       if (statusDot) {
         statusDot.dataset.online = String(ok);
@@ -571,7 +640,7 @@
         const retryUi = createAssistantNode();
         followScroll = true;
         scrollChatBottom(true);
-        connectSSE(`${API_BASE}/ask-stream`, { query: retryQuery, chatMode }, retryUi);
+        connectSSE(`${API_BASE}/ask-stream`, { query: retryQuery, chatMode:ui.requestMode??chatMode,operationId:ui.operationId }, retryUi);
       });
       ui.errEl.appendChild(btn);
     }
@@ -606,8 +675,10 @@
     }
     const queryText = String(payload.query || '').trim();
     const useChat = payload.chatMode !== undefined ? Boolean(payload.chatMode) : chatMode;
+    const operationId=payload.operationId||newOperation();
+    if(ui){ui.operationId=operationId;ui.requestMode=useChat;}
     const reqBody = {
-      query: queryText,
+      query: queryText, operationId, sessionId:currentSessionId, expectedMessages:confirmedMessages,
       mode: useChat ? 'chat' : 'deep',
       chat_mode: useChat,
       history: Array.isArray(payload.history) ? payload.history : buildTrimmedHistory(),
@@ -616,6 +687,7 @@
     };
 
     const ctrl = new AbortController();
+    const myGen = chatGen;
     activeStreamCtrl = ctrl;
     syncSendButtons();
 
@@ -630,7 +702,7 @@
         clearTimeout(flushTimer);
         flushTimer = null;
       }
-      if (!pendingDelta || !ui) return;
+      if (myGen !== chatGen || !pendingDelta || !ui) return;
       ui.thinkEl.hidden = true;
       accumulated += pendingDelta;
       pendingDelta = '';
@@ -638,7 +710,10 @@
       scrollChatBottom(false);
     };
 
+    const canTouchGraph = () => myGen === chatGen && workspace === 'live' && viewMode === 'chat';
+
     const dispatchBlock = block => {
+      if (myGen !== chatGen) return true;
       let eventName = '';
       const dataLines = [];
       for (const line of block.split(/\r?\n/)) {
@@ -647,10 +722,7 @@
       }
       const raw = dataLines.join('\n');
       if (!raw) return false;
-      if (raw === '[DONE]') {
-        finished = true;
-        return true;
-      }
+      if (raw === '[DONE]') return false;
       let obj;
       try { obj = JSON.parse(raw); } catch { return false; }
 
@@ -667,7 +739,7 @@
           ui.tagsEl.hidden = false;
         }
         const ids = extractHighlightIds(obj);
-        if (engine) {
+        if (engine && canTouchGraph()) {
           if (ids.length) engine.traceFromNodes(ids, 2);
           engine.setState({ coreEnergy: 1.24, dimAmbient: 0.62 });
           invalidate();
@@ -676,7 +748,7 @@
         const topic = parseTopic(obj);
         const topicEl = $('chatTopic');
         if (topic && topicEl) topicEl.textContent = topic;
-        if (engine && obj.category) {
+        if (engine && obj.category && canTouchGraph()) {
           engine.focusDomain(obj.category);
           invalidate();
         }
@@ -685,7 +757,7 @@
         if (ui && ui.thinkLabel && !accumulated) {
           ui.thinkLabel.textContent = '思考中…';
         }
-        if (engine) {
+        if (engine && canTouchGraph()) {
           engine.setState({ coreEnergy: Math.min(1.55, 1.08 + ticks * 0.09) });
           invalidate();
         }
@@ -693,7 +765,7 @@
         const topic = parseTopic(obj);
         const topicEl = $('chatTopic');
         if (topic && topicEl) topicEl.textContent = topic;
-        if (engine) {
+        if (engine && canTouchGraph()) {
           engine.triggerBloom(obj.category || '');
           invalidate();
         }
@@ -707,12 +779,18 @@
         flushDelta();
         finished = true;
         const finalText = typeof obj.reply === 'string' && obj.reply.trim() ? obj.reply : accumulated;
+        if (!finalText.trim() || obj.saved===false) {
+          if(ui) { ui.thinkEl.hidden=true;showInlineError(ui,'回答未完成或未能保存',queryText); }
+          return true;
+        }
         if (ui) {
           ui.thinkEl.hidden = true;
           ui.bodyEl.classList.remove('md-stream');
           renderSafeMarkdown(ui.bodyEl, finalText);
           scrollChatBottom(false);
         }
+        if (typeof obj.sessionId==='string' && obj.sessionId) currentSessionId=obj.sessionId;
+        if (Number.isSafeInteger(obj.messageCount)) confirmedMessages=obj.messageCount;
         if (typeof obj.sessionSummary === 'string') sessionSummary = obj.sessionSummary;
         const topic = parseTopic(obj);
         const topicEl = $('chatTopic');
@@ -722,7 +800,7 @@
           history.push({ role: 'assistant', content: finalText });
           if (history.length > 24) history = history.slice(-24);
         }
-        if (engine) {
+        if (engine && canTouchGraph()) {
           engine.setState({ coreEnergy: 1.08, dimAmbient: 0.72 });
           invalidate();
         }
@@ -780,21 +858,16 @@
     } catch (err) {
       flushDelta();
       if (ctrl.signal.aborted) {
-        if (ui) {
+        if (myGen === chatGen && ui) {
           ui.thinkEl.hidden = true;
           if (accumulated.trim()) {
             ui.bodyEl.classList.remove('md-stream');
             renderSafeMarkdown(ui.bodyEl, accumulated);
-            if (queryText) {
-              history.push({ role: 'user', content: queryText });
-              history.push({ role: 'assistant', content: accumulated });
-              if (history.length > 24) history = history.slice(-24);
-            }
           }
         }
         return;
       }
-      if (ui) {
+      if (myGen === chatGen && ui) {
         ui.thinkEl.hidden = true;
         showInlineError(ui, '暂时无法连接到许知言服务，请检查网络后重试。', queryText);
       }
@@ -808,7 +881,7 @@
 
   function sendQuery(rawText) {
     const q = String(rawText || '').trim();
-    if (!q) return;
+    if (!q || activeStreamCtrl) return;
     openChat();
     followScroll = true;
     appendUserBubble(q);
@@ -822,11 +895,14 @@
   }
 
   function resetConversation() {
+    chatGen++;
     if (activeStreamCtrl) {
       activeStreamCtrl.abort();
       activeStreamCtrl = null;
     }
     history = [];
+    currentSessionId=undefined;
+    confirmedMessages=undefined;
     sessionSummary = '';
     const box = $('chatMessages');
     if (box) {
@@ -847,38 +923,53 @@
 
   // ===== 模式 B：深度脉络后台服务 =====
   async function probeReportUrl(base) {
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
     try {
-      const res = await fetch(`${base}/api/health`, { headers: { Accept: 'application/json' } });
+      const res = await fetch(`${base}/api/health`, {
+        headers: { Accept: 'application/json' },
+        ...(ctrl ? { signal: ctrl.signal } : {})
+      });
       if (!res.ok) return null;
       const json = await res.json();
       return json && json.ok && json.service === 'xuzhiyan-deep-analysis' ? json : null;
     } catch {
       return null;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
-  async function checkReportService() {
+  async function checkReportService(opts = {}) {
+    if (reportServiceProbePromise && !opts.force) return reportServiceProbePromise;
     const bar = $('deepServiceStatus');
-    let info = await probeReportUrl(REPORT_API);
-    if (!info && REPORT_API !== DEFAULT_REPORT_API) {
-      info = await probeReportUrl(DEFAULT_REPORT_API);
-      if (info) REPORT_API = DEFAULT_REPORT_API;
-    }
-    reportServiceOnline = Boolean(info);
-    if (!bar) return;
-    if (info) {
-      bar.hidden = true;
-      bar.dataset.state = 'online';
-      bar.textContent = '';
-      loadReportList();
-    } else {
-      bar.hidden = false;
-      bar.dataset.state = 'offline';
-      bar.textContent = '服务未连接';
-    }
+    reportServiceProbePromise = (async () => {
+      let info = await probeReportUrl(REPORT_API);
+      if (!info && REPORT_API !== DEFAULT_REPORT_API) {
+        info = await probeReportUrl(DEFAULT_REPORT_API);
+        if (info) REPORT_API = DEFAULT_REPORT_API;
+      }
+      reportServiceOnline = Boolean(info);
+      if (!bar) return reportServiceOnline;
+      if (info) {
+        bar.hidden = true;
+        bar.dataset.state = 'online';
+        bar.textContent = '';
+        if (!opts.skipListLoad) loadReportList();
+      } else {
+        bar.hidden = false;
+        bar.dataset.state = 'offline';
+        bar.textContent = '服务未连接';
+      }
+      return reportServiceOnline;
+    })().finally(() => {
+      reportServiceProbePromise = null;
+    });
+    return reportServiceProbePromise;
   }
 
-  function switchDeepTab(tab) {
+  function switchDeepTab(tab, opts = {}) {
+    resetDeleteConfirm();
     const isNew = tab === 'new';
     const tn = $('deepTabNew'), tl = $('deepTabList');
     const pn = $('deepNewPanel'), pl = $('deepListPanel');
@@ -886,7 +977,8 @@
     if (tl) { tl.classList.toggle('active', !isNew); tl.setAttribute('aria-selected', String(!isNew)); }
     if (pn) pn.hidden = !isNew;
     if (pl) pl.hidden = isNew;
-    if (!isNew && reportServiceOnline) loadReportList();
+    if (isNew) syncAnalysisModeUI();
+    if (!isNew && reportServiceOnline && !opts.skipLoad) loadReportList();
   }
 
   function renderProgressCard(data) {
@@ -896,15 +988,23 @@
     const bar = $('deepProgressBar');
     const list = $('deepStageList');
     const log = $('deepLogText');
+    const actions = $('deepProgressActions');
     if (!card) return;
     card.hidden = false;
-    const p = Math.max(0, Math.min(100, Number(data.progress || 0)));
+    const p = Math.max(0, Math.min(100, Number(data.progress ?? 0)));
     if (title && data.title) title.textContent = data.title;
-    if (pct) pct.textContent = `${p}%`;
-    if (bar && bar.firstElementChild) bar.firstElementChild.style.width = `${p}%`;
+    if (pct && data.progress !== undefined) pct.textContent = `${p}%`;
+    if (bar && bar.firstElementChild && data.progress !== undefined) bar.firstElementChild.style.width = `${p}%`;
     if (list && Array.isArray(data.stages)) {
       list.replaceChildren();
-      const iconMap = { pending: '待命', running: '进行中', done: '已完成', failed: '失败' };
+      const iconMap = {
+        pending: '待命',
+        running: '进行中',
+        done: '已完成',
+        failed: '失败',
+        cancelled: '已取消',
+        interrupted: '已中断'
+      };
       for (const st of data.stages) {
         const li = document.createElement('li');
         li.className = 'stage-item';
@@ -917,20 +1017,123 @@
         list.appendChild(li);
       }
     }
-    if (log && data.log) log.textContent = data.log;
+    if (log && data.log !== undefined) log.textContent = data.log;
+    if (actions) {
+      const canCancel = Boolean(activeReportJobId) && (data.status === 'queued' || data.status === 'running' || !data.status);
+      actions.hidden = !canCancel;
+    }
   }
 
-  async function watchReportStream(jobId) {
+  function newOperation(){
+    if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+    return 'op-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);
+  }
+  function postOptions(payload){
+    return {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)};
+  }
+
+  const activity = new Map();
+  function pendingMutation(kind, content) {
+    const key=JSON.stringify(content);
+    const old=activity.get(kind);
+    if (old?.key===key) return old.id;
+    const id=newOperation();
+    activity.set(kind,{id,key});
+    return id;
+  }
+
+  async function stopJob(id,revision) {
+    const kind='cancel:'+id;
+    const operationId=pendingMutation(kind,[id,revision]);
+    const res=await fetch(REPORT_API+'/api/reports/'+encodeURIComponent(id)+'/cancel',
+      postOptions({operationId,expectedRevision:revision}));
+    const receipt=await res.json();
+    if(!res.ok || !receipt?.status) throw new Error('取消未确认，请刷新重试');
+    activity.delete(kind);
+    return receipt;
+  }
+
+  function terminalCard(item) {
+    const labels={cancelled:'分析已取消',interrupted:'分析已中断',failed:'分析未完成',completed:'分析已完成',deleted:'报告已删除'};
+    renderProgressCard({title:labels[item.status]||'报告状态已更新',status:item.status,
+      progress:item.status==='completed'?100:item.progress,log:item.error||item.warnings?.[0]||''});
+  }
+
+  async function cancelActiveReport() {
+    if (!activeReportJobId) return;
+    const id=activeReportJobId;
+    const btn=$('deepCancelBtn');
+    if(btn)btn.disabled=true;
+    try {
+      const result=await stopJob(id,activeRevision);
+      if(activeReportJobId!==id)return;
+      if(!['cancelled','failed','completed','interrupted'].includes(result.status)){
+        renderProgressCard({log:'报告已更新，请核对当前进度'});return;
+      }
+      activeReportCtrl?.abort();
+      activeReportCtrl=null;
+      activeReportJobId=null;
+      terminalCard(result);
+      await loadReportList();
+    } catch {
+      if(activeReportJobId===id)renderProgressCard({log:'取消未确认，请刷新重试'});
+    } finally {if(btn)btn.disabled=false;}
+  }
+
+  async function reconcileProgress(id,ctrl,attempt){
+    if(ctrl.signal.aborted || activeReportCtrl!==ctrl)return;
+    renderProgressCard({title:'正在核对进度',log:'连接中断，已保留任务'});
+    try {
+      const res=await fetch(REPORT_API+'/api/reports/'+encodeURIComponent(id),{signal:ctrl.signal,cache:'no-store'});
+      if ([401,403,404,410].includes(res.status)) {
+        if (ctrl.signal.aborted || activeReportCtrl!==ctrl) return;
+        activeReportJobId=null;
+        terminalCard({status:[404,410].includes(res.status)?'deleted':'interrupted',error:'请刷新历史报告'});
+        return;
+      }
+      const {report}=await res.json();
+      if(ctrl.signal.aborted || activeReportCtrl!==ctrl)return;
+      if(!res.ok || !report)throw new Error();
+      if(!['running','queued'].includes(report.status)){
+        activeReportJobId=null;
+        terminalCard(report);
+        await loadReportList();
+        return;
+      }
+      activeRevision=report.revision;
+      renderProgressCard({...report,title:'分析仍在进行',log:'连接中断，可在历史报告查看进度'});
+      if (attempt<2) {
+        const timer=setTimeout(()=>{
+          if(activeReportJobId===id && !ctrl.signal.aborted)void watchReportStream(id,attempt+1);
+        },1200*(attempt+1));
+        timer?.unref?.();
+      } else {
+        activeReportJobId=null;
+        renderProgressCard({title:'请在历史报告中查看进度',status:'interrupted',log:''});
+      }
+    } catch {
+      if(!ctrl.signal.aborted && activeReportCtrl===ctrl){
+        activeReportJobId=null;
+        renderProgressCard({title:'暂时无法确认进度',log:'请在历史报告中刷新'});
+      }
+    }
+  }
+
+
+  async function watchReportStream(jobId,attempt=0) {
     if (activeReportCtrl) activeReportCtrl.abort();
     const ctrl = new AbortController();
     activeReportCtrl = ctrl;
+    activeReportJobId = jobId;
+    let reader = null;
     try {
       const res = await fetch(`${REPORT_API}/api/reports/${encodeURIComponent(jobId)}/stream`, {
         headers: { Accept: 'text/event-stream' },
         signal: ctrl.signal
       });
-      if (!res.ok || !res.body) return;
-      const reader = res.body.getReader();
+      if (ctrl.signal.aborted) return;
+      if (!res.ok || !res.body) throw new Error('进度暂不可用');
+      reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = '';
       while (!ctrl.signal.aborted) {
@@ -948,8 +1151,11 @@
           if (!raw) continue;
           let obj;
           try { obj = JSON.parse(raw); } catch { continue; }
-          if (ev === 'snapshot' || ev === 'progress') renderProgressCard(obj);
-          if (ev === 'breach' && obj.breach && engine) {
+          if (activeReportCtrl!==ctrl) return;
+          if (Number.isSafeInteger(obj.revision)) activeRevision=obj.revision;
+          if (ev==='warning')renderProgressCard({log:obj.warning||'部分资料未能读取'});
+          if (ev === 'snapshot' || ev === 'progress') renderProgressCard({...obj,log:obj.log||obj.warnings?.[0]||''});
+          if (ev === 'breach' && obj.breach && engine && viewMode === 'deep' && workspace === 'deep') {
             if (Array.isArray(obj.breach.seedNodes) && obj.breach.seedNodes.length) {
               engine.traceFromNodes(obj.breach.seedNodes, 2);
               if (obj.breach.domain) engine.focusDomain(obj.breach.domain);
@@ -957,20 +1163,50 @@
             }
           }
           if (ev === 'done') {
-            renderProgressCard({ progress: 100, log: '深度报告已生成，正在打开脉络详情…' });
+            if (activeReportJobId === jobId) activeReportJobId = null;
+            const wasViewingNew = !$('deepNewPanel')?.hidden;
+            const seqBefore = detailRequestSeq;
+            renderProgressCard({ title: '分析已完成', status: 'completed', progress: 100, log: '深度报告已生成，正在打开脉络详情…' });
             await loadReportList();
-            await openReportDetail(jobId);
-            switchDeepTab('list');
+            if (!ctrl.signal.aborted && viewMode === 'deep' && detailRequestSeq === seqBefore && (wasViewingNew || currentReport?.id === jobId)) {
+              await openReportDetail(jobId);
+              switchDeepTab('list');
+            }
+            return;
+          }
+          if (ev === 'cancelled') {
+            if (activeReportJobId === jobId) activeReportJobId = null;
+            renderProgressCard({ title: '分析已取消', status: 'cancelled', log: '任务已取消。' });
+            await loadReportList();
+            return;
+          }
+          if (ev === 'interrupted') {
+            if (activeReportJobId === jobId) activeReportJobId = null;
+            renderProgressCard({ title: '分析已中断', status: 'interrupted', log: '服务重启导致分析中断，可在报告详情中补充后继续。' });
+            await loadReportList();
             return;
           }
           if (ev === 'error') {
-            renderProgressCard({ log: `分析失败：${obj.error || '请检查模型配置后重试'}` });
+            if (activeReportJobId === jobId) activeReportJobId = null;
+            renderProgressCard({ title: '分析未完成', status: 'failed', log: `分析失败：${obj.error || '请检查模型配置后重试'}` });
+            await loadReportList();
             return;
           }
         }
         if (done) break;
       }
-    } catch {}
+    } catch {
+      // A closed stream without a terminal event needs a state read, never a new POST.
+    } finally {
+      try {
+        if (ctrl.signal.aborted && reader) await reader.cancel().catch(() => {});
+      } catch {}
+      try { reader?.releaseLock(); } catch {}
+      if (activeReportCtrl===ctrl && activeReportJobId===jobId && !ctrl.signal.aborted) {
+        await reconcileProgress(jobId,ctrl,attempt);
+      }
+      if (activeReportCtrl===ctrl && (ctrl.signal.aborted || activeReportJobId!==jobId)) activeReportCtrl=null;
+    }
   }
 
   async function submitDeepReport() {
@@ -978,7 +1214,11 @@
     const focusEl = $('deepFocusInput');
     const btn = $('deepSubmitBtn');
     const context = String(ctxEl?.value || '').trim();
-    if (!context) return;
+    if (!context || btn?.disabled) return;
+    if (activeReportJobId && activeReportCtrl && !activeReportCtrl.signal.aborted) {
+      renderProgressCard({log:'请先在历史报告中核对上次进度'});
+      await watchReportStream(activeReportJobId,2);return;
+    }
     if (!reportServiceOnline) {
       await checkReportService();
       if (!reportServiceOnline) return;
@@ -986,18 +1226,26 @@
     const focusRaw = String(focusEl?.value || '').trim();
     const focusQuestions = focusRaw ? focusRaw.split(/[;\n；]+/).map(s => s.trim()).filter(Boolean) : [];
     if (btn) btn.disabled = true;
-    renderProgressCard({ title: '正在创建后台分析任务…', progress: 4, stages: [], log: '' });
+    if (activeReportCtrl) {
+      activeReportCtrl.abort();
+      activeReportCtrl = null;
+    }
+    activeReportJobId = null;
+    renderProgressCard({ title: '正在创建后台分析任务…', status: 'queued', progress: 4, stages: [], log: '' });
     try {
       const res = await fetch(`${REPORT_API}/api/reports`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ context, focusQuestions, depth: deepDepth, llmConfig: buildPayloadLlmConfig() })
+        body: JSON.stringify({context,focusQuestions,depth:deepDepth,analysisMode,llmConfig:buildPayloadLlmConfig(),
+          operationId:pendingMutation('create',[context,focusQuestions,deepDepth,analysisMode])})
       });
       const data = await res.json();
       if (!res.ok || !data.ok) throw new Error(data.error || '提交失败');
+      activity.delete('create');activeRevision=data.revision;
       await watchReportStream(data.jobId);
     } catch (err) {
-      renderProgressCard({ title: '提交未成功', progress: 0, log: err?.message || '无法连接本地服务' });
+      activeReportJobId = null;
+      renderProgressCard({ title: '提交未成功', status: 'failed', progress: 0, log: err?.message || '无法连接本地服务' });
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -1006,10 +1254,13 @@
   async function loadReportList() {
     const box = $('deepReportList');
     if (!box || !reportServiceOnline) return;
+    const myListSeq = ++reportListSeq;
     try {
       const res = await fetch(`${REPORT_API}/api/reports`);
       const json = await res.json();
-      const items = Array.isArray(json.items) ? json.items : [];
+      if (myListSeq !== reportListSeq) return;
+      if(!res.ok || json.ok===false || !Array.isArray(json.items))throw new Error();
+      const items=json.items;
       box.replaceChildren();
       if (!items.length) {
         const empty = document.createElement('p');
@@ -1018,10 +1269,11 @@
         box.appendChild(empty);
         return;
       }
-      const statusLabel = { queued: '排队中', running: '分析中', completed: '已完成', failed: '未完成' };
+      const statusLabel = { queued: '排队中', running: '分析中', completed: '已完成', failed: '未完成', cancelled: '已取消', interrupted: '已中断' };
       for (const item of items) {
         const btn = document.createElement('button');
         btn.type = 'button';
+        btn.dataset.reportId = item.id;
         btn.className = 'report-item' + (currentReport?.id === item.id ? ' active' : '');
         const head = document.createElement('div');
         head.className = 'report-item-head';
@@ -1037,52 +1289,297 @@
         btn.addEventListener('click', () => openReportDetail(item.id));
         box.appendChild(btn);
       }
-    } catch {}
+    } catch {
+      if(myListSeq!==reportListSeq)return;
+      box.querySelector?.('.list-retry')?.remove?.();
+      const retry=document.createElement('button');
+      retry.type='button';retry.className='ghost-pill list-retry';
+      retry.textContent='历史报告加载失败，重试';
+      retry.addEventListener('click',loadReportList);
+      if(box.prepend)box.prepend(retry);else box.appendChild(retry);
+    }
   }
 
   async function copyText(text, btn, doneLabel) {
+    if (btn.disabled) return;
+    const old = btn.textContent;
+    btn.disabled = true;
     try {
-      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
-      const old = btn.textContent;
+      if (!text || !navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
+      await navigator.clipboard.writeText(text);
       btn.textContent = doneLabel;
-      setTimeout(() => { btn.textContent = old; }, 1600);
-    } catch {}
+    } catch {
+      btn.textContent = '复制失败';
+    } finally {
+      setTimeout(() => { btn.textContent = old; btn.disabled = false; }, 1600);
+    }
+  }
+
+  function setDetailViewActive(active) {
+    const listPanel = $('deepListPanel');
+    const listBox = $('deepReportList');
+    if (listPanel) listPanel.classList.toggle('is-detail-view', Boolean(active));
+    if (listBox) listBox.hidden = Boolean(active);
+  }
+
+  function exitReportDetail() {
+    resetDeleteConfirm();
+    detailRequestSeq++;
+    const detail = $('deepReportDetail');
+    if (detail) detail.replaceChildren();
+    currentReport = null;
+    clearGraphHighlights();
+    setDetailViewActive(false);
+    $('deepReportList')?.querySelectorAll('.report-item').forEach(el => el.classList.remove('active'));
+    const sc = detail?.closest('.dock-scroll');
+    if (sc) sc.scrollTop = 0;
+  }
+
+  function renderDetailFallback(detail, message, jobId) {
+    const wrap = document.createElement('div');
+    wrap.className = 'detail-error';
+    const p = document.createElement('p');
+    p.style.margin = '0';
+    p.textContent = message;
+    const actions = document.createElement('div');
+    actions.className = 'detail-error-actions';
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'ghost-pill';
+    retry.textContent = '再试一次';
+    retry.addEventListener('click', () => openReportDetail(jobId));
+    const back = document.createElement('button');
+    back.type = 'button';
+    back.className = 'ghost-pill';
+    back.textContent = '返回列表';
+    back.addEventListener('click', () => {
+      exitReportDetail();
+      loadReportList();
+    });
+    actions.append(retry, back);
+    wrap.append(p, actions);
+    detail.replaceChildren(wrap);
   }
 
   async function openReportDetail(jobId) {
     const detail = $('deepReportDetail');
-    if (!detail || !reportServiceOnline) return;
+    if (!detail) return;
+    resetDeleteConfirm();
+    const mySeq = ++detailRequestSeq;
+    clearGraphHighlights();
+    setDetailViewActive(true);
+    const scTop = detail.closest('.dock-scroll');
+    if (scTop) scTop.scrollTop = 0;
+    const loading = document.createElement('div');
+    loading.className = 'detail-loading';
+    loading.textContent = '正在载入脉络详情…';
+    detail.replaceChildren(loading);
+    if (!reportServiceOnline) {
+      await checkReportService({ skipListLoad: true });
+      if (mySeq !== detailRequestSeq) return;
+    }
+    if (!reportServiceOnline) {
+      renderDetailFallback(detail, '暂时无法连接到服务，请稍后重试。', jobId);
+      return;
+    }
     try {
       const res = await fetch(`${REPORT_API}/api/reports/${encodeURIComponent(jobId)}`);
-      const json = await res.json();
-      if (!res.ok || !json.report) return;
+      const json = await res.json().catch(() => ({}));
+      if (mySeq !== detailRequestSeq) return;
+      if (!res.ok || !json.report) {
+        renderDetailFallback(detail, json?.error || '未能载入这份报告，可能已被删除或无权查看。', jobId);
+        return;
+      }
       const r = json.report;
       currentReport = r;
+      $('deepReportList')?.querySelectorAll('.report-item').forEach(el => {
+        el.classList.toggle('active', el.dataset.reportId === r.id);
+      });
       detail.replaceChildren();
 
-      // 核心脉络总览
-      const sumSec = document.createElement('div');
-      sumSec.className = 'detail-section';
-      const sh = document.createElement('h3');
-      sh.textContent = '核心脉络总览';
-      const sp = document.createElement('p');
-      sp.style.margin = '0';
-      sp.style.fontSize = '13.5px';
-      sp.style.lineHeight = '1.7';
-      sp.textContent = r.summary || (r.status === 'running' || r.status === 'queued' ? `分析中（${r.progress || 0}%）` : '暂无摘要');
-      sumSec.append(sh, sp);
-      detail.appendChild(sumSec);
+      // 详情顶部工具栏（返回列表 + 二次确认删除）
+      const toolbar = document.createElement('div');
+      toolbar.className = 'detail-toolbar';
+      const btnBack = document.createElement('button');
+      btnBack.type = 'button';
+      btnBack.className = 'detail-back-btn';
+      btnBack.textContent = '← 历史列表';
+      btnBack.addEventListener('click', exitReportDetail);
+      const btnDel = document.createElement('button');
+      btnDel.type = 'button';
+      btnDel.className = 'detail-delete-btn';
+      btnDel.textContent = '删除';
+      let confirmTimer = null;
+      const revertDeleteBtn = () => {
+        clearTimeout(confirmTimer);
+        confirmTimer = null;
+        if (!btnDel.isConnected) return;
+        btnDel.classList.remove('is-confirm');
+        btnDel.textContent = '删除';
+      };
+      btnDel.addEventListener('blur', revertDeleteBtn);
+      btnDel.addEventListener('click', async () => {
+        if (!btnDel.classList.contains('is-confirm')) {
+          btnDel.classList.add('is-confirm');
+          btnDel.textContent = '确认删除？';
+          activeDeleteReset = revertDeleteBtn;
+          clearTimeout(confirmTimer);
+          confirmTimer = setTimeout(() => {
+            revertDeleteBtn();
+            if (activeDeleteReset === revertDeleteBtn) activeDeleteReset = null;
+          }, 3500);
+          return;
+        }
+        clearTimeout(confirmTimer);
+        if (activeDeleteReset === revertDeleteBtn) activeDeleteReset = null;
+        btnDel.disabled = true;
+        try {
+          const delRes=await fetch(REPORT_API+'/api/reports/'+encodeURIComponent(r.id)+(r.revision==null?'':'?revision='+r.revision),{method:'DELETE'});
+          if (!btnDel.isConnected) return;
+          if (!delRes.ok) {
+            btnDel.classList.remove('is-confirm');
+            btnDel.textContent = '删除失败';
+            btnDel.disabled = false;
+            return;
+          }
+          if (activeReportJobId === r.id) {
+            activeReportCtrl?.abort();
+            activeReportCtrl = null;
+            activeReportJobId = null;
+          }
+          exitReportDetail();
+          await loadReportList();
+        } catch {
+          if (!btnDel.isConnected) return;
+          btnDel.classList.remove('is-confirm');
+          btnDel.textContent = '删除失败';
+          btnDel.disabled = false;
+        }
+      });
+      toolbar.append(btnBack, btnDel);
+      detail.appendChild(toolbar);
+      const note=r.error||r.warnings?.[0]||(['limited','degraded'].includes(r.quality)?'部分参考资料未取得':'');
+      if(note){
+        const notice=document.createElement('p');notice.className='log-text';notice.setAttribute('role','status');
+        notice.textContent=note;detail.appendChild(notice);
+      }
+
+      // 高危 / 边界安全提醒横幅（置于标题与直答之前，纯 textContent 防 XSS，无风险时零占位）
+      const rawRisk = String(r.riskLevel || r.storyDeck?.riskLevel || '').toLowerCase();
+      const rawNotice = String(r.safetyNotice || r.storyDeck?.safetyNotice || '').trim();
+      const safetyLevel = rawRisk === 'high' ? 'high' : (rawRisk === 'attention' ? 'attention' : (rawNotice ? 'attention' : ''));
+      const safetyText = rawNotice || (safetyLevel === 'high' ? DEFAULT_HIGH_SAFETY_NOTICE : (safetyLevel === 'attention' ? DEFAULT_ATTENTION_SAFETY_NOTICE : ''));
+      if (safetyText) {
+        const safetyBanner = document.createElement('div');
+        safetyBanner.className = `detail-safety-banner is-${safetyLevel || 'attention'}`;
+        safetyBanner.setAttribute('role', 'note');
+        const safetyTitle = document.createElement('strong');
+        safetyTitle.textContent = safetyLevel === 'high' ? '安全优先提醒' : '边界留意提醒';
+        const safetyBody = document.createElement('p');
+        safetyBody.textContent = safetyText;
+        safetyBanner.append(safetyTitle, safetyBody);
+        detail.appendChild(safetyBanner);
+      }
+
+      // 直答结论与可视化报告入口
+      const verdictSec = document.createElement('div');
+      verdictSec.className = 'detail-section verdict-card';
+      const vh = document.createElement('h3');
+      vh.textContent = r.directVerdict ? '直答结论' : '核心脉络总览';
+      const modeLabel = r.analysisMode && ANALYSIS_MODE_LABELS[r.analysisMode];
+      if (modeLabel) {
+        const vHead = document.createElement('div');
+        vHead.className = 'verdict-head-row';
+        const modeTag = document.createElement('span');
+        modeTag.className = 'detail-mode-tag';
+        modeTag.textContent = modeLabel;
+        vHead.append(vh, modeTag);
+        verdictSec.append(vHead);
+      } else {
+        verdictSec.append(vh);
+      }
+      const vp = document.createElement('p');
+      vp.textContent = r.directVerdict || r.summary || (r.status === 'running' || r.status === 'queued' ? `分析中（${r.progress || 0}%）` : '暂无摘要');
+      verdictSec.append(vp);
+      if (r.directVerdict && r.summary && r.summary !== r.directVerdict) {
+        const vSub = document.createElement('p');
+        vSub.className = 'verdict-sub';
+        vSub.textContent = r.summary;
+        verdictSec.appendChild(vSub);
+      }
+      if (r.createdAt) {
+        const d = new Date(r.createdAt);
+        if (!Number.isNaN(d.getTime())) {
+          const dNote = document.createElement('p');
+          dNote.className = 'detail-date-note';
+          dNote.textContent = `生成于 ${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+          verdictSec.appendChild(dNote);
+        }
+      }
+      if (r.status === 'completed' && (r.available?.visual ?? Boolean(r.storyDeck || r.hasVisualHtml))) {
+        const btnVisual = document.createElement('a');
+        btnVisual.className = 'visual-report-cta';
+        btnVisual.href = `${REPORT_API}/api/reports/${encodeURIComponent(r.id)}/visual`;
+        btnVisual.target = '_blank';
+        btnVisual.rel = 'noopener noreferrer';
+        btnVisual.textContent = '打开可视化报告';
+        const arrow = document.createElement('span');
+        arrow.setAttribute('aria-hidden', 'true');
+        arrow.textContent = '↗';
+        btnVisual.appendChild(arrow);
+        verdictSec.appendChild(btnVisual);
+      }
+      if (r.status === 'completed' && r.markdownReport?.trim()) {
+        const quickRow = document.createElement('div');
+        quickRow.className = 'verdict-quick-row';
+        const btnExport = document.createElement('a');
+        btnExport.className = 'verdict-quick-btn';
+        btnExport.href = `${REPORT_API}/api/reports/${encodeURIComponent(r.id)}/export?format=md`;
+        btnExport.download = `xuzhiyan-report-${r.id}.md`;
+        btnExport.textContent = '导出全文';
+        const btnCopySum = document.createElement('button');
+        btnCopySum.type = 'button';
+        btnCopySum.className = 'verdict-quick-btn';
+        btnCopySum.textContent = '复制摘要';
+        const summaryParts = [];
+        if (r.title) summaryParts.push(r.title);
+        if (safetyText) summaryParts.push(`安全提醒：${safetyText}`);
+        if (r.directVerdict) summaryParts.push(`直答结论：${r.directVerdict}`);
+        if (r.summary && r.summary !== r.directVerdict) summaryParts.push(r.summary);
+        if (Array.isArray(r.breaches) && r.breaches.length) {
+          summaryParts.push('关键脉络：\n' + r.breaches.map(b => `- ${b.title || b.id}${b.rootCause ? `：${b.rootCause}` : ''}`).join('\n'));
+        }
+        btnCopySum.addEventListener('click', () => copyText(summaryParts.join('\n\n'), btnCopySum, '已复制'));
+        quickRow.append(btnExport, btnCopySum);
+        verdictSec.appendChild(quickRow);
+      }
+      detail.appendChild(verdictSec);
       if (r.status === 'running' || r.status === 'queued') {
         watchReportStream(jobId);
       }
 
-      // 可点击的破口列表 -> 点亮全图星链
+      // 可点击的破口列表 -> 点亮全图星链 + 可一键退出聚焦
       if (Array.isArray(r.breaches) && r.breaches.length) {
         const bSec = document.createElement('div');
         bSec.className = 'detail-section';
+        const headRow = document.createElement('div');
+        headRow.className = 'section-head-row';
         const bh = document.createElement('h3');
         bh.textContent = '关键脉络';
-        bSec.appendChild(bh);
+        const btnClearFocus = document.createElement('button');
+        btnClearFocus.type = 'button';
+        btnClearFocus.className = 'focus-clear-btn';
+        btnClearFocus.textContent = '退出聚焦';
+        btnClearFocus.hidden = true;
+        const resetBreachFocus = () => {
+          bSec.querySelectorAll('.breach-card').forEach(el => el.classList.remove('active'));
+          btnClearFocus.hidden = true;
+          clearGraphHighlights();
+          resetCamera();
+        };
+        btnClearFocus.addEventListener('click', resetBreachFocus);
+        headRow.append(bh, btnClearFocus);
+        bSec.appendChild(headRow);
         r.breaches.forEach(b => {
           const card = document.createElement('button');
           card.type = 'button';
@@ -1100,8 +1597,14 @@
           desc.textContent = b.rootCause || b.longTermPattern || b.symptom || '';
           card.append(titleRow, desc);
           card.addEventListener('click', () => {
+            const wasActive = card.classList.contains('active');
+            if (wasActive) {
+              resetBreachFocus();
+              return;
+            }
             bSec.querySelectorAll('.breach-card').forEach(el => el.classList.remove('active'));
             card.classList.add('active');
+            btnClearFocus.hidden = false;
             if (engine) {
               const seeds = Array.isArray(b.seedNodes) && b.seedNodes.length ? b.seedNodes : ['W'];
               engine.traceFromNodes(seeds, 3);
@@ -1114,36 +1617,102 @@
         detail.appendChild(bSec);
       }
 
-      // 完整解读报告
+      // 完整解读报告（默认折叠，避免长文顶走底部操作）
       if (r.markdownReport) {
-        const mdSec = document.createElement('div');
-        mdSec.className = 'detail-section';
-        const mh = document.createElement('h3');
+        const mdFold = document.createElement('details');
+        mdFold.className = 'detail-section report-md-fold';
+        const mh = document.createElement('summary');
         mh.textContent = '完整解读报告';
         const mdBody = document.createElement('div');
         mdBody.className = 'md-body';
-        mdBody.style.fontSize = '13.5px';
-        mdBody.style.lineHeight = '1.78';
         renderSafeMarkdown(mdBody, r.markdownReport);
-        mdSec.append(mh, mdBody);
-        detail.appendChild(mdSec);
+        mdFold.append(mh, mdBody);
+        detail.appendChild(mdFold);
       }
 
-      // 交接给自己的 AI
-      if (r.markdownReport || r.aiHandoffJson) {
-        const copyRow = document.createElement('div');
-        copyRow.className = 'copy-row';
+      // 补充新情况
+      if (r.status === 'completed' || r.status === 'interrupted' || r.status === 'cancelled' || r.status === 'failed') {
+        const details = document.createElement('details');
+        details.className = 'append-box';
+        const summary = document.createElement('summary');
+        summary.textContent = '补充新情况';
+        const bodyWrap = document.createElement('div');
+        bodyWrap.className = 'append-box-body';
+        const input = document.createElement('textarea');
+        input.placeholder = '补充新的事实或进展';
+        input.rows = 3;
+        const btnAppend = document.createElement('button');
+        btnAppend.type = 'button';
+        btnAppend.className = 'append-submit-btn';
+        btnAppend.textContent = '继续分析';
+        btnAppend.addEventListener('click', async () => {
+          const extraContext = input.value.trim();
+          if (!extraContext) return;
+          btnAppend.disabled = true;
+          try {
+            const res = await fetch(`${REPORT_API}/api/reports/${encodeURIComponent(r.id)}/append`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({extraContext,focusQuestions:[],llmConfig:buildPayloadLlmConfig(),
+                expectedRevision:r.revision,operationId:pendingMutation('append:'+r.id,[extraContext,r.revision])})
+            });
+            const ack=await res.json();
+            if(!res.ok || !ack.ok)throw new Error(ack.error || '补充未保存');
+            activeRevision=ack.revision;
+            activity.delete('append:'+r.id);
+            input.value = '';
+            details.open = false;
+            switchDeepTab('new');
+            renderProgressCard({ title: '正在结合新情况重析脉络', status: 'queued', progress: 4, stages: [], log: '' });
+            watchReportStream(r.id);
+          } catch {
+            btnAppend.textContent='补充未保存，重试';
+          } finally {
+            btnAppend.disabled = false;
+          }
+        });
+        bodyWrap.append(input, btnAppend);
+        details.append(summary, bodyWrap);
+        detail.appendChild(details);
+      }
+
+      // 操作与交接
+      const copyRow = document.createElement('div');
+      copyRow.className = 'copy-row';
+      if (r.status === 'running' || r.status === 'queued') {
+        const btnCancel = document.createElement('button');
+        btnCancel.type = 'button';
+        btnCancel.textContent = '取消分析';
+        btnCancel.addEventListener('click', async () => {
+          btnCancel.disabled = true;
+          try {
+            const receipt=await stopJob(r.id,r.revision);
+            if(activeReportJobId===r.id){
+              activeReportCtrl?.abort();activeReportCtrl=null;activeReportJobId=null;
+              terminalCard(receipt);
+            }
+            await loadReportList();
+            if(currentReport?.id===r.id)await openReportDetail(r.id);
+          } catch { btnCancel.textContent='取消未确认，重试'; }
+          finally {
+            btnCancel.disabled = false;
+          }
+        });
+        copyRow.appendChild(btnCancel);
+      }
+      if (r.status==='completed' && (r.markdownReport || r.aiHandoffJson)) {
         const btnMd = document.createElement('button');
         btnMd.type = 'button';
-        btnMd.textContent = '复制报告';
+        btnMd.textContent = '复制完整报告';
         btnMd.addEventListener('click', () => copyText(r.markdownReport || '', btnMd, '已复制'));
         const btnJson = document.createElement('button');
         btnJson.type = 'button';
-        btnJson.textContent = '复制 JSON';
-        btnJson.addEventListener('click', () => copyText(JSON.stringify(r.aiHandoffJson || r, null, 2), btnJson, '已复制'));
-        copyRow.append(btnMd, btnJson);
-        detail.appendChild(copyRow);
+        btnJson.textContent = '复制交接数据';
+        btnJson.addEventListener('click', () => copyText(JSON.stringify(r.aiHandoffJson, null, 2), btnJson, '已复制'));
+        if (r.markdownReport) copyRow.append(btnMd);
+        if (r.aiHandoffJson) copyRow.append(btnJson);
       }
+      if (copyRow.children.length) detail.appendChild(copyRow);
 
       if (engine && r.graphTrace?.highlightNodeIds?.length) {
         engine.setState({
@@ -1155,7 +1724,9 @@
         engine.triggerBloom();
         invalidate();
       }
-    } catch {}
+    } catch {
+      renderDetailFallback(detail, '载入报告时遇到一点问题，请重试。', jobId);
+    }
   }
 
   // ===== 接口设置浮层（默认官方 / 自由自定义 API） =====
@@ -1228,10 +1799,13 @@
 
   function readApiModalForm() {
     const isCustom = Boolean($('apiProviderCustom')?.classList.contains('active'));
+    if (!isCustom) {
+      return { ...defaultApiConfig(), provider: 'official' };
+    }
     const customHeaders = parseJsonObjectField($('apiCustomHeaders')?.value, '自定义请求头');
     const extraBody = parseJsonObjectField($('apiExtraBody')?.value, '附加请求参数');
     return {
-      provider: isCustom ? 'custom' : 'official',
+      provider: 'custom',
       protocol: $('apiProtocol')?.value || 'openai',
       endpoint: ($('apiEndpoint')?.value || '').trim(),
       apiKey: ($('apiKey')?.value || '').trim(),
@@ -1250,8 +1824,11 @@
   function openApiModal() {
     const modal = $('apiSettingsModal');
     if (!modal) return;
+    lastFocusedBeforeModal = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     fillApiModalForm(apiConfig);
     modal.hidden = false;
+    const focusTarget = apiConfig.provider === 'custom' ? $('apiProviderCustom') : $('apiProviderOfficial');
+    (focusTarget || $('btnCloseApiModal'))?.focus?.();
   }
 
   function closeApiModal() {
@@ -1259,6 +1836,9 @@
     if (!modal) return;
     modal.hidden = true;
     setApiStatus('', '');
+    const restore = lastFocusedBeforeModal;
+    lastFocusedBeforeModal = null;
+    if (restore && restore.isConnected) restore.focus?.();
   }
 
   async function testApiConnection() {
@@ -1266,9 +1846,10 @@
     try {
       draft = readApiModalForm();
     } catch (err) {
-      setApiStatus('err', err?.message || 'JSON 格式有误');
+      setApiStatus('err', err?.message || '参数格式有误');
       return;
     }
+    const mySeq = ++apiTestSeq;
     const btn = $('btnApiTest');
     if (btn) btn.disabled = true;
     setApiStatus('', '连接中…');
@@ -1279,15 +1860,17 @@
         body: JSON.stringify({ llmConfig: draft })
       });
       const json = await res.json().catch(() => ({}));
+      if (mySeq !== apiTestSeq) return;
       if (json && json.ok) {
-        setApiStatus('ok', `连接正常 · ${json.latencyMs || 0}ms`);
+        setApiStatus('ok', '连接正常');
       } else {
-        setApiStatus('err', json?.error || '连接失败');
+        setApiStatus('err', json?.error ? '连接未成功，请核对地址与凭据' : '连接失败');
       }
     } catch {
-      setApiStatus('err', '无法连接本地服务');
+      if (mySeq !== apiTestSeq) return;
+      setApiStatus('err', '暂时无法连接服务，请稍后重试');
     } finally {
-      if (btn) btn.disabled = false;
+      if (mySeq === apiTestSeq && btn) btn.disabled = false;
     }
   }
 
@@ -1321,7 +1904,7 @@
         setApiStatus('err', err?.message || 'JSON 格式有误');
         return;
       }
-      saveApiConfig(draft);
+      if (!saveApiConfig(draft)) { setApiStatus('err','设置仅本次有效，未能保存'); return; }
       closeApiModal();
     });
 
@@ -1373,7 +1956,34 @@
     }, { passive: true });
 
     $('deepTabNew')?.addEventListener('click', () => switchDeepTab('new'));
-    $('deepTabList')?.addEventListener('click', () => switchDeepTab('list'));
+    $('deepTabList')?.addEventListener('click', () => {
+      if ($('deepTabList')?.classList.contains('active') && $('deepListPanel')?.classList.contains('is-detail-view')) {
+        exitReportDetail();
+        return;
+      }
+      switchDeepTab('list');
+    });
+    const setAnalysisMode = mode => {
+      analysisMode = ANALYSIS_MODE_LABELS[mode] ? mode : 'relationship';
+      syncAnalysisModeUI();
+    };
+    const intentButtons = Array.from(document.querySelectorAll('.intent-pill'));
+    intentButtons.forEach((btn, idx) => {
+      btn.addEventListener('click', () => setAnalysisMode(btn.dataset.mode));
+      btn.addEventListener('keydown', e => {
+        let nextIdx = -1;
+        if (e.key === 'ArrowRight' || e.key === 'ArrowDown') nextIdx = (idx + 1) % intentButtons.length;
+        else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') nextIdx = (idx - 1 + intentButtons.length) % intentButtons.length;
+        else if (e.key === 'Home') nextIdx = 0;
+        else if (e.key === 'End') nextIdx = intentButtons.length - 1;
+        if (nextIdx < 0) return;
+        e.preventDefault();
+        const target = intentButtons[nextIdx];
+        setAnalysisMode(target.dataset.mode);
+        target.focus();
+      });
+    });
+
     $('deepDepthQuick')?.addEventListener('click', () => {
       deepDepth = 'quick';
       $('deepDepthQuick')?.classList.add('active');
@@ -1389,6 +1999,7 @@
       $('deepDepthQuick')?.setAttribute('aria-pressed', 'false');
     });
     $('deepSubmitBtn')?.addEventListener('click', submitDeepReport);
+    $('deepCancelBtn')?.addEventListener('click', cancelActiveReport);
 
     // 交互：全自由 360° 球面旋转 + 惯性 + Shift/右键平移 + 光标中心缩放 + 点击溯源
     if (canvas) {
@@ -1398,7 +2009,8 @@
         hideTooltip();
         canvas.setPointerCapture?.(e.pointerId);
         pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, pan: e.shiftKey || e.button !== 0 });
-        lastClickDown = { x: e.clientX, y: e.clientY, t: performance.now(), button: e.button };
+        if (pointers.size >= 2) multiTouchActive = true;
+        lastClickDown = multiTouchActive ? null : { x: e.clientX, y: e.clientY, t: performance.now(), button: e.button };
         lastDragSample = { dx: 0, dy: 0, t: performance.now(), pan: e.shiftKey || e.button !== 0 };
       });
 
@@ -1453,8 +2065,9 @@
 
       const onPointerUp = e => {
         if (!pointers.delete(e.pointerId)) return;
+        const isCleanUp = e.type === 'pointerup';
         const now = performance.now();
-        if (lastClickDown && lastClickDown.button === 0 && Math.hypot(e.clientX - lastClickDown.x, e.clientY - lastClickDown.y) < 5 && now - lastClickDown.t < 320 && engine) {
+        if (isCleanUp && !multiTouchActive && pointers.size === 0 && lastClickDown && lastClickDown.button === 0 && Math.hypot(e.clientX - lastClickDown.x, e.clientY - lastClickDown.y) < 5 && now - lastClickDown.t < 320 && engine) {
           const hit = engine.hitTest(e.clientX, e.clientY);
           if (hit) {
             engine.traceFromNodes([hit.id], 2);
@@ -1465,11 +2078,12 @@
             hideTooltip();
             const st = engine.getStats();
             const cam = engine.getCamera();
-            const hasHighlight = (st.activeHighlightCount > 0 || st.activeEdgeCount > 0);
+            const hasHighlight = (st.activeHighlightCount > 0 || st.activeEdgeCount > 0 || Boolean(document.querySelector('.breach-card.active')));
             const movedView = Math.abs(cam.panX || 0) > 20 || Math.abs(cam.panY || 0) > 20 || Math.abs((cam.zoom || 1) - 1) > 0.15;
+            const notPanorama = cam.preset !== '3d' || movedView;
             if (hasHighlight) {
               clearGraphHighlights();
-              if (movedView) resetCamera();
+              if (notPanorama) resetCamera();
             } else if (viewMode === 'chat' || viewMode === 'deep') {
               closeChat();
               resetCamera();
@@ -1477,9 +2091,10 @@
               resetCamera();
             }
           }
-        } else if (lastDragSample && !lastDragSample.pan && now - lastDragSample.t < 90 && engine && (lastDragSample.dx || lastDragSample.dy)) {
+        } else if (isCleanUp && !multiTouchActive && lastDragSample && !lastDragSample.pan && now - lastDragSample.t < 90 && engine && (lastDragSample.dx || lastDragSample.dy)) {
           engine.impulse(lastDragSample.dx * 0.055, lastDragSample.dy * 0.055);
         }
+        if (pointers.size === 0) multiTouchActive = false;
         lastClickDown = null;
         lastDragSample = null;
         invalidate();
@@ -1502,8 +2117,24 @@
         hideTooltip();
       });
       document.addEventListener('keydown', e => {
-        if (e.key !== 'Escape') return;
         const apiModal = $('apiSettingsModal');
+        if (e.key === 'Tab' && apiModal && !apiModal.hidden) {
+          const focusables = Array.from(apiModal.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'))
+            .filter(el => el.offsetParent !== null);
+          if (focusables.length) {
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            if (e.shiftKey && document.activeElement === first) {
+              e.preventDefault();
+              last.focus();
+            } else if (!e.shiftKey && document.activeElement === last) {
+              e.preventDefault();
+              first.focus();
+            }
+          }
+          return;
+        }
+        if (e.key !== 'Escape') return;
         if (apiModal && !apiModal.hidden) { closeApiModal(); return; }
         const activeTag = document.activeElement?.tagName;
         if (activeTag === 'TEXTAREA' || activeTag === 'INPUT') {
@@ -1512,8 +2143,9 @@
         }
         if (tooltip && !tooltip.hidden) { hideTooltip(); return; }
         const st = engine?.getStats?.();
-        if (st && (st.activeHighlightCount > 0 || st.activeEdgeCount > 0)) {
+        if ((st && (st.activeHighlightCount > 0 || st.activeEdgeCount > 0)) || document.querySelector('.breach-card.active')) {
           clearGraphHighlights();
+          resetCamera();
           return;
         }
         if (viewMode === 'chat' || viewMode === 'deep') {
@@ -1556,8 +2188,42 @@
       }
     });
     window.addEventListener('resize', markResize);
-    if (window.ResizeObserver && stageViewport) new window.ResizeObserver(markResize).observe(stageViewport);
+    if (window.ResizeObserver && stageViewport) {
+      resizeObs = new window.ResizeObserver(markResize);
+      resizeObs.observe(stageViewport);
+    }
     motionMedia.addEventListener?.('change', () => setAutoRotate(!motionMedia.matches));
+    window.addEventListener('pagehide', e => {
+      if (e && e.persisted) {
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        pointers.clear();
+        hideTooltip();
+        return;
+      }
+      cleanupResources();
+    });
+  }
+
+  function cleanupResources() {
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (layoutResizeTimer) {
+      clearTimeout(layoutResizeTimer);
+      layoutResizeTimer = null;
+    }
+    try { activeStreamCtrl?.abort(); } catch {}
+    try { activeReportCtrl?.abort(); } catch {}
+    activeStreamCtrl = null;
+    activeReportCtrl = null;
+    activeReportJobId = null;
+    resizeObs?.disconnect?.();
+    resizeObs = null;
+    engine?.dispose?.();
   }
 
   window.XzyGraphController = {
@@ -1568,6 +2234,7 @@
     openChat,
     closeChat,
     connectSSE,
+    destroy: cleanupResources,
     getApiConfig: () => ({ ...apiConfig }),
     setApiConfig: cfg => saveApiConfig(cfg),
     engine,
@@ -1575,6 +2242,7 @@
       mode: viewMode,
       workspace,
       chatMode,
+      analysisMode,
       sessionSummary,
       history: history.slice(),
       apiBase: API_BASE,
@@ -1584,6 +2252,7 @@
   };
 
   bindEvents();
+  syncAnalysisModeUI();
   syncApiButtonIndicator();
   syncModeButtons();
   setAutoRotate(autoRotate);
@@ -1595,13 +2264,19 @@
   try {
     const sp = new URLSearchParams(window.location.search || '');
     if (sp.get('view') === 'deep') {
-      switchWorkspace('deep');
       const rid = sp.get('report');
       if (rid) {
-        checkReportService().then(() => {
-          openReportDetail(rid);
-          switchDeepTab('list');
+        switchWorkspace('deep', { skipProbe: true });
+        switchDeepTab('list', { skipLoad: true });
+        checkReportService({ skipListLoad: true }).then(async online => {
+          if (online) {
+            await Promise.all([loadReportList(), openReportDetail(rid)]);
+          } else {
+            await openReportDetail(rid);
+          }
         });
+      } else {
+        switchWorkspace('deep');
       }
     }
   } catch {}

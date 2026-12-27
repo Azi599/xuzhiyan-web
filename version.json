@@ -1,4 +1,28 @@
 {
-  "version": "1.0.2",
-  "releasedAt": "2026-12-26"
+  "version": "1.1.1",
+  "releasedAt": "2026-12-27",
+  "files": {
+    "index.html": "ebd094fc0e70cfbe09a6502d630ee81e492227c8b43ef2e63aab846e66c73744",
+    "styles.css": "3a9ce8cc2b88e15a6db18584d2c2dde7a84060deb14b8ebf38e177866aa4cf88",
+    "app.js": "3a182fc625bd4fa8e35b715e2d45b4da9a86e1e1de15513e679b30f730b5c5d3",
+    "graph_engine.js": "7a46b3e1e3ec3642c0564efc9d682fcf8b18e7b16447f02df6617f276271a8b2",
+    "graph_data.js": "43212d1e72be4349bd570045e9ba51ab2adf22d754f409e17fc70f46c338a8fe",
+    "graph_kernel.wasm": "ae3bffe1937b4ad69b3a056e0581d3efbca156866a020a98cfd63c10b6bc4d71",
+    "graph_kernel_loader.js": "7962e733bfec27ba2fdf3e131c6339f0bd466c8b2b23444a3306ebc6a18bf55e",
+    "server/report_server.mjs": "dd8ef3a649a587133594bde773097c2a9d8f23e86ee707d255a32f158b3a56dc",
+    "server/auto_update.mjs": "5a08fecebf785045cf3c901393503844e9d8ba0ccf924b8685d447789551b9da",
+    "server/analyzer.mjs": "48c4ff9d193565fc9db89206a9b8f2cbaabe4cd8b5c10adcf499e1c13b09d38c",
+    "server/auth_store.mjs": "123b42115ce073bbc36f054af9019adaaebe87e6382b3e672025ca6f15ae389f",
+    "server/store_io.mjs": "55e156f8e9626ed95146942cee71ac18c473b911166d12ab62d79d453011d578",
+    "server/kb_index.mjs": "faa36ce06bf6066b00a26f7a897a084a253dd3d86394f3378c1fe668f02b30bd",
+    "server/graph_catalog.json": "6bda8bc5600761f6e9ff08cbd4ae82f00e2dae970ee7a0abe1828a709376db55",
+    "server/cognition_engine.mjs": "179497ba9760de28d425f2b5c483c15811210a5dfdca635a0822c50ee644faa6",
+    "server/visual_report_renderer.mjs": "91df7017a41a3d0f2ff1c2e7f36325aa18d33e96825fc859d07aa1b14fbe5631",
+    "server/llm_client.mjs": "704cf12a5482b3a458919aa946e9583e91996a31449b4314cedb9ff242e4438f",
+    "server/mcp_http.mjs": "a18a47034709d62e0e274f364088d9154532da2dc08adc72e02db11ccf7050c3",
+    "server/mcp_core.mjs": "0e33913b50ad585159af815695e6ceca5b274d4141496e393aef1c9dbea7448e",
+    "server/mcp_server.mjs": "2ae24c55a176df255865511f53e8c7389e8a318327a741e4d8b9a14f85bbcb66",
+    "server/xzy_advisor_bridge.py": "2a91b3a1390b69da981e7e0bee072608cb3134aaf1652a0d04450ba5dfb9197f",
+    "server/eval_suite.mjs": "8e98e6adf416d6adb544c31c178188c88c4d5cb32c5a39bed2af4a92ef2dc763"
+  }
 }

@@ -12,6 +12,8 @@ const CHECK_FILES = [
   'server/kb_index.mjs', 'server/analyzer.mjs', 'server/report_server.mjs',
   'server/mcp_server.mjs', 'server/auto_update.mjs', 'server/llm_client.mjs',
   'server/auth_store.mjs', 'server/mcp_core.mjs', 'server/mcp_http.mjs',
+  'server/visual_report_renderer.mjs',
+  'server/cognition_engine.mjs', 'server/eval_suite.mjs',
   'server/xzy_advisor_bridge.py',
   'server/skill/xuzhiyan-relation-intake/SKILL.md'
 ];
@@ -57,7 +59,7 @@ function testForbiddenAndDataIntegrity() {
   assert.equal(data.links.length, 16637 * 3, 'expected full 16637 directed edges (packed * 3)');
   assert.equal(data.meta.brand, '许知言');
   assert.equal(data.meta.eng, undefined, 'meta.eng should be removed');
-  console.log(`PASS 1/5: 禁词/隐私/密钥门禁 + 100% 全量数据(${data.nodes.length} 节点 / ${data.links.length / 3} 边)`);
+  console.log(`PASS 1/12: 禁词/隐私/密钥门禁 + 100% 全量数据(${data.nodes.length} 节点 / ${data.links.length / 3} 边)`);
   return data;
 }
 
@@ -99,7 +101,7 @@ async function testBloodWasmKernel(data) {
   const rv = kernel.evalTrival(new Uint32Array([1, 100]), 2, 0, 0);
   assert.equal(rv.truth, 2);
   assert.equal(rv.bestAsk, 1);
-  console.log(`PASS 2/5: Blood WASM 真内核(投影 ${projMs.toFixed(2)}ms / 16,637边BFS ${traceMs.toFixed(2)}ms / 三值逻辑 PASS)`);
+  console.log(`PASS 2/12: Blood WASM 真内核(投影 ${projMs.toFixed(2)}ms / 16,637边BFS ${traceMs.toFixed(2)}ms / 三值逻辑 PASS)`);
 }
 
 function makeMockCanvas() {
@@ -194,7 +196,7 @@ function testEngineFallback(data) {
   for (let i = 0; i < 200; i++) still = engine.stepCamera(0.05);
   assert.equal(still, false, 'engine animations should settle to idle');
   engine.dispose();
-  console.log(`PASS 3/5: 渲染引擎契约(全量 ${frame.nodeCount}/${frame.edgeCount} / 零渐变 / 阻尼 / 光浪 / 因果溯源 ${trace.nodeIds.length} 点)`);
+  console.log(`PASS 3/12: 渲染引擎契约(全量 ${frame.nodeCount}/${frame.edgeCount} / 零渐变 / 阻尼 / 光浪 / 因果溯源 ${trace.nodeIds.length} 点)`);
 }
 
 function makeFakeElement(tag = 'div') {
@@ -326,7 +328,7 @@ async function testAppAndSSE() {
     fetch: async (url, opts = {}) => {
       const s = String(url);
       if (s.endsWith('/health')) {
-        return { ok: true, status: 200, json: async () => ({ ok: true, version: '3.2.3', stats: { nodeCount: 5043, edgeCount: 16637 } }) };
+        return { ok: true, status: 200, json: async () => ({ ok: true, version: '3.2.4', stats: { nodeCount: 5043, edgeCount: 16637 } }) };
       }
       if (s.endsWith('/api/reports')) {
         return { ok: true, status: 200, json: async () => ({ ok: true, items: [] }) };
@@ -385,6 +387,8 @@ async function testAppAndSSE() {
   vm.runInContext(fs.readFileSync(path.join(ROOT, 'app.js'), 'utf8'), ctx);
   assert.ok(win.XzyGraphController, 'missing window.XzyGraphController');
 
+  win.XzyGraphController.openChat();
+  assert.equal(win.XzyGraphController.getState().mode, 'chat');
   await win.XzyGraphController.connectSSE('https://swwdjx.top/advisor/api/ask-stream', {
     query: '朋友没说谢谢我很在意',
     chatMode: true
@@ -396,7 +400,18 @@ async function testAppAndSSE() {
   assert.ok(calls.bloom.includes('与友人'), 'tree_bloom must call triggerBloom');
   const st = win.XzyGraphController.getState();
   assert.equal(st.sessionSummary, '友邻期待');
-  console.log('PASS 4/5: 前端 SSE 逐字节 UTF-8 / CRLF / CORS 白名单头 / 星图联动');
+  const beforeSwitch = JSON.stringify(calls);
+  const lateStream = win.XzyGraphController.connectSSE(lastUrl, { query: 'SSE', chatMode: true });
+  win.XzyGraphController.switchWorkspace('deep', { skipProbe: true });
+  await lateStream;
+  assert.equal(JSON.stringify(calls), beforeSwitch, 'late chat stream must leave the report graph untouched');
+  win.XzyGraphController.openChat();
+  const staleStream = win.XzyGraphController.connectSSE(lastUrl, { query: 'SSE', chatMode: true });
+  win.XzyGraphController.resetConversation();
+  await staleStream;
+  assert.equal(win.XzyGraphController.getState().history.length, 0);
+  assert.equal(win.XzyGraphController.getState().sessionSummary, '');
+  console.log('PASS 4/12: 前端 SSE 逐字节 UTF-8 / CRLF / CORS 白名单头 / 星图联动');
 }
 
 function testMcpServerStdio() {
@@ -429,13 +444,23 @@ function testMcpServerStdio() {
           child.kill();
           try {
             assert.equal(responses[0].result?.serverInfo?.name, 'xuzhiyan-relation-mcp');
+            assert.equal(responses[0].result?.serverInfo?.version, '1.1.1');
             const tools = responses[1].result?.tools || [];
-            assert.equal(tools.length, 7, `expected 7 MCP tools, got ${tools.length}`);
+            assert.equal(tools.length, 6, `expected 6 high-level MCP tools by default, got ${tools.length}`);
+            const toolNames = tools.map(t => t.name).sort();
+            assert.deepEqual(toolNames, [
+              'analyze_conflict',
+              'analyze_relationship',
+              'answer_relationship_question',
+              'evaluate_relationship_change',
+              'generate_relationship_report',
+              'review_decision'
+            ]);
             const tracePayload = JSON.parse(responses[2].result.content[0].text);
-            assert.equal(tracePayload.usedWasm, true, 'MCP trace tool should use Blood WASM');
+            assert.equal(tracePayload.usedWasm, true, 'legacy MCP trace tool should remain callable and use Blood WASM');
             assert.equal(tracePayload.graphScale.nodes, 5043);
             assert.equal(tracePayload.graphScale.edges, 16637);
-            console.log(`PASS 5/8: MCP Server stdio(7 工具 / Blood WASM 实时溯源 ${tracePayload.matchedClaims.length} 命题 + ${tracePayload.matchedAxiomNodes.length} 节点)`);
+            console.log(`PASS 5/12: MCP Server stdio(默认6高层工具 / 旧名xuzhiyan_trace_axioms兼容 / Blood WASM ${tracePayload.matchedClaims.length} 命题 + ${tracePayload.matchedAxiomNodes.length} 节点)`);
             resolve();
           } catch (err) {
             reject(err);
@@ -460,12 +485,16 @@ async function testAutoUpdaterOffline() {
   const { pathToFileURL } = require('node:url');
   const mod = await import(pathToFileURL(path.join(ROOT, 'server', 'auto_update.mjs')).href);
 
-  // 1. 开关检查
+  // 1. 开关检查 + 大小写不敏感保护路径
   assert.equal(mod.isAutoUpdateDisabled({ XZY_NO_AUTO_UPDATE: '1' }), true);
   assert.equal(mod.isAutoUpdateDisabled({ XZY_NO_AUTO_UPDATE: 'true' }), true);
   assert.equal(mod.isAutoUpdateDisabled({}), false);
+  for (const p of ['DATA/reports/a.json', 'data/x.json', '.ENV', '.env.local', '.Git/HEAD', 'NODE_MODULES/a.js']) {
+    assert.equal(mod.isProtectedRelPath(p), true, `expected protected path: ${p}`);
+  }
+  assert.equal(mod.isProtectedRelPath('app.js'), false);
 
-  // 2. 排他锁互斥与过期回收
+  // 2. 排他锁互斥、ownerToken 防误删与过期回收
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xzy-upd-test-'));
   try {
     const lockDir = path.join(tmpDir, 'data');
@@ -473,15 +502,24 @@ async function testAutoUpdaterOffline() {
     assert.equal(l1.ok, true, 'first lock acquire should succeed');
     const l2 = mod.tryAcquireUpdateLock(lockDir, 60_000);
     assert.equal(l2.ok, false, 'concurrent lock acquire must fail');
+    // 模拟他方接管锁内容后，旧持有者 release 不得误删新锁
+    fs.writeFileSync(l1.lockFile, '99999 0 foreign-owner-token\n', 'utf8');
     l1.release();
+    assert.equal(fs.existsSync(l1.lockFile), true, 'stale owner release must not remove foreign lock');
+    fs.unlinkSync(l1.lockFile);
     const l3 = mod.tryAcquireUpdateLock(lockDir, 60_000);
     assert.equal(l3.ok, true, 'lock after release should succeed');
     // 模拟过期锁回收
     const past = new Date(Date.now() - 10 * 60_000);
     fs.utimesSync(l3.lockFile, past, past);
     const l4 = mod.tryAcquireUpdateLock(lockDir, 5 * 60_000);
-    assert.equal(l4.ok, true, 'expired lock should be reclaimed');
-    l4.release();
+    assert.equal(l4.ok, false, 'a live updater cannot be evicted by age');
+    l3.release();
+    fs.writeFileSync(l3.lockFile,'0 0 abandoned');
+    fs.utimesSync(l3.lockFile,past,past);
+    const l5=mod.tryAcquireUpdateLock(lockDir,5 * 60_000);
+    assert.equal(l5.ok,true,'dead lock should be reclaimed');
+    l5.release();
 
     // Helper: 构造标准 POSIX ustar tar.gz
     function buildTarGz(entries) {
@@ -514,18 +552,12 @@ async function testAutoUpdaterOffline() {
     const validWasm = Buffer.alloc(8192, 0);
     Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]).copy(validWasm, 0);
     const validHtml = Buffer.from('<!DOCTYPE html><html><body>' + 'x'.repeat(600) + '</body></html>', 'utf8');
-    const baseEntries = [
-      ['xuzhiyan-web-main/index.html', validHtml],
-      ['xuzhiyan-web-main/app.js', Buffer.from('// updated app\n')],
-      ['xuzhiyan-web-main/graph_engine.js', Buffer.from('// engine\n')],
-      ['xuzhiyan-web-main/graph_data.js', Buffer.from('// data\n')],
-      ['xuzhiyan-web-main/graph_kernel.wasm', validWasm],
-      ['xuzhiyan-web-main/server/report_server.mjs', Buffer.from('// server\n')],
-      ['xuzhiyan-web-main/server/auto_update.mjs', Buffer.from('// updater\n')],
-      ['xuzhiyan-web-main/version.json', Buffer.from(JSON.stringify({ version: '1.0.1' }))],
-      ['xuzhiyan-web-main/data/reports/keep.json', Buffer.from('{"evil":true}')],
-      ['xuzhiyan-web-main/.env', Buffer.from('BAD=1')]
-    ];
+    const baseEntries=mod.REQUIRED_FILES.map(rel=>['xuzhiyan-web-main/'+rel,fs.readFileSync(path.join(ROOT,rel))]);
+    const realManifest=JSON.parse(fs.readFileSync(path.join(ROOT,'version.json'),'utf8'));
+    baseEntries.push(
+      ['xuzhiyan-web-main/data/reports/keep.json',Buffer.from('invalid')],
+      ['xuzhiyan-web-main/.env',Buffer.from('invalid')]
+    );
 
     // 3a. 缺核心文件必须拒绝
     assert.throws(
@@ -542,11 +574,21 @@ async function testAutoUpdaterOffline() {
       /魔数/
     );
 
-    // 3c. 路径穿越必须拒绝
+    // 3c. 路径穿越与 Windows 保留名必须拒绝
     const travEntries = [...baseEntries, ['xuzhiyan-web-main/../../escape.txt', Buffer.from('pwn')]];
     assert.throws(
       () => mod.applyArchiveToRoot(buildTarGz(travEntries), tmpDir, { sha: 'bad3' }),
       /路径穿越|越界/
+    );
+    const reservedEntries = [...baseEntries, ['xuzhiyan-web-main/CON.txt', Buffer.from('bad')]];
+    assert.throws(
+      () => mod.applyArchiveToRoot(buildTarGz(reservedEntries), tmpDir, { sha: 'bad4' }),
+      /越界|异常路径/
+    );
+    const trailDotEntries = [...baseEntries, ['xuzhiyan-web-main/notes.txt.', Buffer.from('bad')]];
+    assert.throws(
+      () => mod.applyArchiveToRoot(buildTarGz(trailDotEntries), tmpDir, { sha: 'bad5' }),
+      /越界|异常路径/
     );
 
     // 3d. 合法包原子替换 + 保护本地 data/reports 与 .env
@@ -554,15 +596,30 @@ async function testAutoUpdaterOffline() {
     fs.writeFileSync(path.join(tmpDir, 'data', 'reports', 'keep.json'), '{"mine":true}');
     fs.writeFileSync(path.join(tmpDir, '.env'), 'MINE=1');
 
-    const res = mod.applyArchiveToRoot(buildTarGz(baseEntries), tmpDir, { sha: 'abc1234567890', version: '1.0.1' });
-    assert.equal(res.written, 8);
-    assert.equal(res.version, '1.0.1');
-    assert.equal(fs.readFileSync(path.join(tmpDir, 'app.js'), 'utf8'), '// updated app\n');
+    const res = mod.applyArchiveToRoot(buildTarGz(baseEntries), tmpDir, { sha:'abc1234567890',version:realManifest.version });
+    assert.equal(res.written, mod.REQUIRED_FILES.length);
+    assert.equal(res.version, realManifest.version);
+    assert.deepEqual(fs.readFileSync(path.join(tmpDir,'app.js')),fs.readFileSync(path.join(ROOT,'app.js')));
     assert.equal(fs.readFileSync(path.join(tmpDir, 'data', 'reports', 'keep.json'), 'utf8'), '{"mine":true}');
     assert.equal(fs.readFileSync(path.join(tmpDir, '.env'), 'utf8'), 'MINE=1');
     const installed = JSON.parse(fs.readFileSync(path.join(tmpDir, 'data', 'installed_version.json'), 'utf8'));
     assert.equal(installed.sha, 'abc1234567890');
-    console.log('PASS 6/6: 自动更新安全门禁(开关/排他锁与过期回收/缺文件&坏魔数&路径穿越拦截/保护 data & .env)');
+
+    // 3e. Round 4: 目标路径若为目录必须预检拒写，不留半残或 .bak
+    const conflictRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xzy-upd-dir-'));
+    try {
+      fs.mkdirSync(path.join(conflictRoot, 'app.js'), { recursive: true });
+      fs.writeFileSync(path.join(conflictRoot, 'index.html'), 'KEEP_ME', 'utf8');
+      assert.throws(
+        () => mod.applyArchiveToRoot(buildTarGz(baseEntries), conflictRoot, { sha:'bad_dir',version:realManifest.version }),
+        /目录|普通文件|非文件/
+      );
+      assert.equal(fs.readFileSync(path.join(conflictRoot, 'index.html'), 'utf8'), 'KEEP_ME', 'directory conflict must abort before writing other files');
+      assert.equal(fs.statSync(path.join(conflictRoot, 'app.js')).isDirectory(), true);
+    } finally {
+      fs.rmSync(conflictRoot, { recursive: true, force: true });
+    }
+    console.log('PASS 6/12: 自动更新安全门禁(开关/大小写保护/ownerToken锁/缺文件&坏魔数&路径穿越&保留名&目录冲突预检/保护 data & .env)');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -618,7 +675,7 @@ async function testLlmClientOffline() {
     temperature: 0.7,
     reasoningEffort: 'high',
     customHeaders: { 'X-Custom': 'yes', 'Authorization': 'Bearer override' },
-    extraBody: { top_p: 0.9, model: 'override-model' },
+    extraBody: JSON.parse('{"top_p":0.9,"model":"override-model","__proto__":{"polluted":true},"constructor":{"bad":1}}'),
     systemPrompt: 'extra sys',
     systemPromptMode: 'replace'
   }, { stream: true });
@@ -626,8 +683,23 @@ async function testLlmClientOffline() {
   assert.equal(rOpenai.headers['X-Custom'], 'yes');
   assert.equal(rOpenai.body.model, 'override-model');
   assert.equal(rOpenai.body.top_p, 0.9);
+  assert.equal(rOpenai.body.polluted, undefined, 'extraBody must strip __proto__');
+  assert.equal(Object.prototype.polluted, undefined, 'prototype must stay clean');
   assert.equal(rOpenai.body.reasoning_effort, 'high');
   assert.equal(rOpenai.body.messages[0].content, 'extra sys');
+
+  // 大小写不敏感请求头去重
+  const rDupHdr = mod.buildCustomRequest(msgs, {
+    provider: 'custom',
+    protocol: 'openai',
+    endpoint: 'https://proxy.example/v1',
+    apiKey: 'demo-token',
+    model: 'my-model',
+    customHeaders: { authorization: 'Bearer lower-override' }
+  });
+  const authHeaderKeys = Object.keys(rDupHdr.headers).filter(k => k.toLowerCase() === 'authorization');
+  assert.deepEqual(authHeaderKeys.length, 1, 'authorization header must be deduplicated case-insensitively');
+  assert.equal(rDupHdr.headers[authHeaderKeys[0]], 'Bearer lower-override');
 
   const rAnthro = mod.buildCustomRequest(msgs, {
     provider: 'custom',
@@ -662,7 +734,52 @@ async function testLlmClientOffline() {
   assert.equal(rGem.headers['x-goog-api-key'], 'demo-gem');
   assert.equal(rGem.body.systemInstruction.parts[0].text, 'sys');
 
-  console.log('PASS 7/7: 统一接口与多协议门禁(默认官方/历史清洗/4协议补全/鉴权/请求头与Body自由覆盖)');
+  // 4. SSRF 与受限协议/IP/头/DNS 守卫
+  for (const badUrl of [
+    'file:///etc/passwd',
+    'ftp://example.com/v1',
+    'http://169.254.169.254/latest/meta-data/',
+    'http://[::ffff:a9fe:a9fe]/v1',
+    'http://2852039166/v1',
+    'http://100.100.100.200/latest/meta-data/',
+    'http://0.0.0.0:8080/v1',
+    'http://metadata.google.internal/computeMetadata/v1/',
+    'http://metadata.google.internal./computeMetadata/v1/',
+    'https://user:pass@api.example.com/v1',
+    'http://[fe80::1]/v1',
+    'http://[64:ff9b::169.254.169.254]/v1',
+    'http://[2002:a9fe:a9fe::1]/v1',
+    'http://[::169.254.169.254]/v1',
+    'http://224.0.0.1/v1',
+    'http://[ff02::1]/v1'
+  ]) {
+    assert.throws(() => mod.validateCustomEndpointUrl(badUrl), /协议|受限|元数据|账号密码/, `must reject ${badUrl}`);
+  }
+  // 受限请求头与 CRLF 拦截
+  for (const badHdr of [
+    { Host: 'evil.com' },
+    { 'Content-Length': '10' },
+    { 'Transfer-Encoding': 'chunked' },
+    { 'Proxy-Authorization': 'Basic x' },
+    { 'X-Bad': 'a\r\nb' }
+  ]) {
+    assert.throws(() => mod.normalizeLlmConfig({ provider: 'custom', endpoint: 'https://api.openai.com/v1', customHeaders: badHdr }, false), /不受允许|非法控制字符/);
+  }
+  assert.ok(mod.validateCustomEndpointUrl('https://api.openai.com/v1'));
+  assert.ok(mod.validateCustomEndpointUrl('http://127.0.0.1:11434/v1'));
+  assert.ok(await mod.assertSafeEndpointDns('http://127.0.0.1:11434/v1'));
+  const prevBlock = process.env.XZY_BLOCK_LOCAL_LLM_ENDPOINTS;
+  process.env.XZY_BLOCK_LOCAL_LLM_ENDPOINTS = '1';
+  try {
+    assert.throws(() => mod.validateCustomEndpointUrl('http://127.0.0.1:11434/v1'), /禁止访问本机/);
+    assert.throws(() => mod.validateCustomEndpointUrl('http://192.168.1.5:8080/v1'), /禁止访问本机/);
+    await assert.rejects(() => mod.assertSafeEndpointDns('http://127.0.0.1:11434/v1'), /禁止访问本机/);
+  } finally {
+    if (prevBlock === undefined) delete process.env.XZY_BLOCK_LOCAL_LLM_ENDPOINTS;
+    else process.env.XZY_BLOCK_LOCAL_LLM_ENDPOINTS = prevBlock;
+  }
+
+  console.log('PASS 7/12: 统一接口与多协议门禁(默认官方/历史清洗/4协议补全/鉴权/覆盖/SSRF+IPv6+头+DNS守卫)');
 }
 
 async function testRemoteMcpMultiTenant() {
@@ -728,7 +845,37 @@ async function testRemoteMcpMultiTenant() {
     })).json();
     assert.ok(tA.token && tB.token && tA.token !== tB.token);
 
-    // 4. alice 初始化 + 列出 7 个工具
+    // 3b. 跨站 Origin CSRF 拦截、过期令牌 401、batch 超限 400
+    const csrfRes = await fetch(`${base}/api/mcp/tokens`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+      body: JSON.stringify({ userId: 'mallory', label: 'csrf' })
+    });
+    assert.equal(csrfRes.status, 403, 'cross-site Origin must not issue tokens');
+
+    const tExp = await (await fetch(`${base}/api/mcp/tokens`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: 'temp_user', label: 'short', ttlMs: 1 })
+    })).json();
+    assert.ok(tExp.token);
+    await new Promise(r => setTimeout(r, 25));
+    const expCall = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tExp.token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
+    });
+    assert.equal(expCall.status, 401, 'expired token must return 401');
+
+    const bigBatch = Array.from({ length: 51 }, (_, i) => ({ jsonrpc: '2.0', id: i + 1, method: 'tools/list' }));
+    const batchRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tA.token}` },
+      body: JSON.stringify(bigBatch)
+    });
+    assert.equal(batchRes.status, 400, 'batch over 50 items must return 400');
+
+    // 4. alice 初始化 + 默认列出 6 个高层专业工具
     const initRes = await fetch(`${base}/mcp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${tA.token}` },
@@ -743,7 +890,7 @@ async function testRemoteMcpMultiTenant() {
       headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${tA.token}`, 'Mcp-Session-Id': mcpSid },
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
     })).json();
-    assert.equal(listRes.result?.tools?.length, 7, 'remote /mcp must expose 7 tools');
+    assert.equal(listRes.result?.tools?.length, 6, 'remote /mcp must expose 6 high-level tools by default');
 
     // 5. 写入 alice 的私人会话与报告文件
     const aliceSess = createOrAppendSession({
@@ -797,7 +944,7 @@ async function testRemoteMcpMultiTenant() {
     })).json();
     assert.ok(aliceRead.result?.content?.[0]?.text.includes('alice private answer'), 'alice must read own session');
 
-    console.log('PASS 8/8: 远程多租户 Streamable HTTP MCP(401鉴权/OAuth发现/7工具/防会话劫持/防跨租户越权读写)');
+    console.log('PASS 8/12: 远程多租户 Streamable HTTP MCP(401鉴权/OAuth/CSRF 403/过期401/batch上限/默认6高层工具/防会话劫持/防跨租户越权)');
   } finally {
     if (server) await new Promise(r => server.close(r));
     if (prevRoot === undefined) delete process.env.XZY_DATA_ROOT;
@@ -821,8 +968,8 @@ async function testRealBackendLive() {
     await new Promise(res => setTimeout(res, 1000));
   }
   assert.ok(health && health.ok, 'local server /api/health failed');
-  assert.equal(health.advisorBackend?.ready, true, 'real v3.2.3 advisorBackend not ready');
-  assert.equal(health.advisorBackend?.version, '3.2.3', 'expected v3.2.3');
+  assert.equal(health.advisorBackend?.ready, true, 'real v3.2.4 advisorBackend not ready');
+  assert.equal(health.advisorBackend?.version, '3.2.4', 'expected v3.2.4');
   assert.equal(health.advisorBackend?.graph?.nodes, 5043, 'expected 5043 nodes in graph worker');
   assert.equal(health.advisorBackend?.graph?.documents, 6002, 'expected 6002 documents');
   assert.equal(health.advisorBackend?.graph?.paths, 40715, 'expected 40715 Blood causal paths');
@@ -856,7 +1003,604 @@ async function testRealBackendLive() {
   assert.ok(!/纺锤|spindle/i.test(tDeep), 'deep stream leaked forbidden words');
   assert.ok(tDeep.includes('xzy-v323-graph/caritas-public') || tDeep.includes('caritas-public'), 'expected real backend retrievalSource');
   void http;
-  console.log(`PASS 6/6: 真实许知言 v3.2.3 内核联调(BGE-Large ONNX / 6,002 文章 / 40,715 Blood 路径 / 直查 + 深度流式零协议泄漏)`);
+  console.log(`PASS 13/13: 真实许知言 v3.2.4 内核联调(BGE-Large ONNX / 6,002 文章 / 40,715 Blood 路径 / 直查 + 深度流式零协议泄漏)`);
+}
+
+async function testVisualReportRendererOffline() {
+  const vm = require('node:vm');
+  const { renderVisualReportHtml } = await import('./server/visual_report_renderer.mjs');
+  const xss = '<script>alert(1)</script>';
+  const fullDeck = {
+    brand: '许知言',
+    title: '完整测试报告',
+    cover: {
+      headline: '测试标题，继续看清',
+      subtitle: '副标题',
+      stats: [
+        { value: '3', unit: '年', label: '相识' },
+        { value: '2', unit: '年', label: '婚姻' },
+        { value: '1', unit: '岁', label: '宝宝' }
+      ]
+    },
+    directVerdict: { headline: '有充分现实理由重估', body: '温和清醒的说明。' },
+    timeline: {
+      title: '时间河',
+      subtitle: '11 个转折',
+      scaleNote: '仅反映叙述走势',
+      items: Array.from({ length: 11 }, (_, i) => ({
+        phase: `节点${i + 1}`, timeTag: `阶段${i + 1}`, fact: i === 0 ? `注入 ${xss}` : `事实${i + 1}`, shift: `变化${i + 1}`, safetyScore: 70 - i * 4
+      }))
+    },
+    ledger: { title: '账本', rows: Array.from({ length: 6 }, (_, i) => ({ dim: `维度${i + 1}`, her: `她${i + 1}`, him: `他${i + 1}`, gap: `缺口${i + 1}` })) },
+    cycle: { title: '闭环', nodes: Array.from({ length: 6 }, (_, i) => ({ id: `c${i + 1}`, short: `环${i + 1}`, detail: `详${i + 1}` })) },
+    breaches: {
+      title: '破口',
+      items: Array.from({ length: 6 }, (_, i) => ({
+        id: `B${i + 1}`, title: `破口${i + 1}`, domain: '与伴侣', surface: '表层', midLayerPattern: '中层', rootAxiom: '底层起点', crossLinks: [{ to: 'B2', how: '关联' }], herNeed: '需要', hisBoundary: '边界', keyQuestion: '追问'
+      }))
+    },
+    quoteCards: { items: Array.from({ length: 5 }, (_, i) => ({ quote: `原话${i + 1}`, speaker: '他说', context: '场景', whatChanged: '变化', boundaryNote: '注记' })) },
+    mirrors: { title: '双镜', left: { label: '左', points: ['一'], blindSpots: ['盲'] }, right: { label: '右', points: ['二'], unknowns: ['未'] } },
+    paths: {
+      stay: { label: '路径 A', horizon: '30-60天', premise: '前提', redLines: [{ title: '红线', detail: '标准' }], signals: '信号' },
+      leave: { label: '路径 B', horizon: '分步准备', premise: '前提', steps: [{ title: '步骤', detail: '做法' }], signals: '安全' }
+    },
+    scripts: { items: Array.from({ length: 4 }, (_, i) => ({ scene: `场景${i + 1}`, oldLoop: '旧说法', newBoundary: '新边界', whyItWorks: '有效' })) },
+    anchors: { items: Array.from({ length: 4 }, (_, i) => ({ id: `a${i + 1}`, title: `锚点${i + 1}`, desc: `说明${i + 1}` })) },
+    closing: { quote: '收尾金句，值得留存。', note: '简短注记' },
+    aiHandoffPrompt: '接续提示词'
+  };
+  const htmlFull = renderVisualReportHtml(fullDeck, `# 章节一\n\n正文 ${xss}\n\n## 章节二\n\n内容`);
+  assert.ok(htmlFull.startsWith('<!doctype html>'), 'full html must start with doctype');
+  assert.ok(htmlFull.includes('Content-Security-Policy'), 'CSP meta required');
+  assert.ok(!/https?:\/\//i.test(htmlFull), 'visual HTML must not contain external URLs');
+  assert.ok(!/纺锤|SPINDLE|例如|WebGL|WASM|BGE|MCP/i.test(htmlFull), 'visual HTML must not contain forbidden words');
+  assert.ok(!/undefined|\[object Object\]|\bNaN\b/.test(htmlFull), 'visual HTML must not contain undefined/NaN/[object Object]');
+  assert.ok(!htmlFull.includes(xss), 'XSS payload must be escaped');
+  assert.equal((htmlFull.match(/<section[^>]*class="[^"]*\bslide\b/g) || []).length, 10, 'full deck must render 10 slides');
+  const scriptMatches = [...htmlFull.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  assert.equal(scriptMatches.length, 1, 'expected exactly 1 inline script');
+  new vm.Script(scriptMatches[0][1]);
+
+  const htmlMin = renderVisualReportHtml({
+    title: '极简测试',
+    analysisMode: 'conflict',
+    riskLevel: 'high',
+    safetyNotice: `安全提示 <script>alert(2)</script>`,
+    timeline: { items: [{ phase: '唯一节点', fact: '只有一条' }] },
+    breaches: { items: [{ title: '破口一', surface: '表一' }, { title: '破口二', surface: '表二' }] }
+  }, '');
+  assert.ok(htmlMin.startsWith('<!doctype html>') && !/undefined|\[object Object\]|\bNaN\b/.test(htmlMin), 'minimal deck must render cleanly');
+  assert.ok(htmlMin.includes('冲突复盘档案'), 'conflict analysisMode eyebrow missing');
+  assert.ok(!htmlMin.includes('<script>alert(2)</script>'), 'safetyNotice XSS must be escaped');
+  assert.ok(htmlMin.includes('安全提示'), 'safetyNotice must render when provided');
+  // Wave 2: 高危空 safetyNotice 默认安全横幅、封面横幅在 <h1> 之前、高危第 9 屏隐藏对抗话术改安全指引卡、工具名别名眉标归一
+  const htmlHighDefault = renderVisualReportHtml({
+    title: '高危默认测试',
+    analysisMode: 'analyze_conflict',
+    riskLevel: 'high',
+    safetyNotice: '',
+    scripts: { items: [{ scene: '争吵', oldLoop: '追问', newBoundary: '离开', whyItWorks: '有效' }] },
+    timeline: { items: [{ phase: '节点', fact: '事实' }] },
+    breaches: { items: [{ title: '破口一', surface: '表一' }] }
+  }, '');
+  assert.ok(htmlHighDefault.includes('冲突复盘档案'), 'analyze_conflict alias eyebrow missing');
+  const bannerIdx = htmlHighDefault.indexOf('safety-banner');
+  const h1Idx = htmlHighDefault.indexOf('<h1 id="h0"');
+  assert.ok(bannerIdx > 0 && h1Idx > bannerIdx, 'cover safety banner must appear before <h1 id="h0">');
+  assert.ok(htmlHighDefault.includes('高风险安全信号') || htmlHighDefault.includes('安全求助'), 'high risk empty safetyNotice must render default banner');
+  const highHtmlBody = htmlHighDefault.split('<script>')[0];
+  assert.ok(!highHtmlBody.includes('data-copy-script'), 'high risk slide 9 must hide data-copy-script');
+  assert.ok(highHtmlBody.includes('safety-guide-panel'), 'high risk slide 9 must render safety guide panel');
+  const htmlAliasDec = renderVisualReportHtml({ title: '别名', analysisMode: 'review_decision' }, '');
+  assert.ok(htmlAliasDec.includes('决策评估档案'), 'review_decision alias eyebrow missing');
+  console.log('PASS 9/12: 通用 10 屏离线视觉报告渲染器(完整+极简/Wave2高危前置与指引/别名归一/CSP/0外链/0禁词/XSS转义/JS语法)');
+}
+
+async function testMcpV2FullAndIsolation() {
+  const http = require('node:http');
+  const os = require('node:os');
+  const prevRoot = process.env.XZY_DATA_ROOT;
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xzy-mcp-v2-'));
+  process.env.XZY_DATA_ROOT = tmpRoot;
+  let server;
+  try {
+    const { handleMcpHttp } = await import('./server/mcp_http.mjs');
+    const { createOrAppendSession } = await import('./server/auth_store.mjs');
+    const { recoverInterruptedJobs } = await import('./server/analyzer.mjs');
+
+    const rDir = path.join(tmpRoot, 'reports');
+    fs.mkdirSync(rDir, { recursive: true });
+    fs.writeFileSync(path.join(rDir, 'r_alice_v2.json'), JSON.stringify({
+      id: 'r_alice_v2',
+      ownerId: 'alice',
+      title: 'Alice V2',
+      status: 'completed',
+      progress: 100,
+      stages: [],
+      breaches: [],
+      markdownReport: '# ALICE_MD_V2\n\nprivate markdown',
+      aiHandoffJson: { protocol: 'xuzhiyan-relation-report/v2', secret: 'ALICE_JSON_V2' },
+      storyDeck: { title: 'Alice Story V2', timeline: { items: [{ phase: '节点', fact: '事实' }] } }
+    }));
+    fs.writeFileSync(path.join(rDir, 'r_alice_v2.html'), '<!doctype html><html><body>ALICE_VISUAL_V2</body></html>');
+    fs.writeFileSync(path.join(rDir, 'r_bob_v2.json'), JSON.stringify({
+      id: 'r_bob_v2', ownerId: 'bob', title: 'Bob V2', status: 'completed', progress: 100, stages: [], breaches: [], markdownReport: 'bob md'
+    }));
+    fs.writeFileSync(path.join(rDir, 'r_orphan_v2.json'), JSON.stringify({
+      id: 'r_orphan_v2', title: 'Orphan', status: 'completed', progress: 100, stages: [], breaches: [], markdownReport: 'orphan md'
+    }));
+    fs.writeFileSync(path.join(rDir, 'r_stale_01.json'), JSON.stringify({
+      id: 'r_stale_01', ownerId: 'alice', title: 'Stale', status: 'running', progress: 40, stages: [], breaches: []
+    }));
+    const aliceSess = createOrAppendSession({ ownerId: 'alice', sessionId: 'sess_a_v2', userMessage: 'q', assistantMessage: 'ALICE_SESS_ANS' });
+
+    const readJsonBody = req => new Promise((resolve, reject) => {
+      let data = '';
+      req.on('data', c => { data += c; });
+      req.on('end', () => { try { resolve(data ? JSON.parse(data) : {}); } catch (e) { reject(e); } });
+      req.on('error', reject);
+    });
+    const sendJson = (res, code, obj) => {
+      const raw = Buffer.from(JSON.stringify(obj), 'utf8');
+      res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': raw.length });
+      res.end(raw);
+    };
+    server = http.createServer((req, res) => {
+      const parsed = new URL(req.url || '/', 'http://127.0.0.1');
+      handleMcpHttp(req, res, parsed, { readJsonBody, sendJson }).then(handled => {
+        if (!handled) sendJson(res, 404, { error: 'not_found' });
+      }).catch(e => sendJson(res, 500, { error: String(e) }));
+    });
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const issue = async userId => (await (await fetch(`${base}/api/mcp/tokens`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ userId, label: userId })
+    })).json()).token;
+    const tokA = await issue('alice');
+    const tokB = await issue('bob');
+    const rpc = (tok, method, params = {}, id = 1) => fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id, method, params })
+    }).then(r => r.json());
+
+    const tools = await rpc(tokA, 'tools/list');
+    assert.equal(tools.result?.tools?.length, 6, 'must expose 6 high-level tools by default');
+
+    const resA = await rpc(tokA, 'resources/list');
+    const resUrisA = (resA.result?.resources || []).map(x => x.uri);
+    assert.ok(resUrisA.includes('xuzhiyan://engine/ethics'), 'engine ethics resource missing');
+    assert.ok(resUrisA.includes('xuzhiyan://engine/framework'), 'engine framework resource missing');
+    assert.ok(resUrisA.some(u => u.includes('r_alice_v2/markdown')), 'alice markdown resource missing');
+    assert.ok(resUrisA.some(u => u.includes('r_alice_v2/visual')), 'alice visual resource missing');
+    assert.ok(resUrisA.some(u => u.includes(aliceSess.id)), 'alice session resource missing');
+
+    const readMdA = await rpc(tokA, 'resources/read', { uri: 'xuzhiyan://reports/r_alice_v2/markdown' });
+    assert.ok(JSON.stringify(readMdA.result).includes('ALICE_MD_V2'));
+    const readVisA = await rpc(tokA, 'resources/read', { uri: 'xuzhiyan://reports/r_alice_v2/visual' });
+    assert.ok(JSON.stringify(readVisA.result).includes('ALICE_VISUAL_V2'));
+
+    const denyMdB = await rpc(tokB, 'resources/read', { uri: 'xuzhiyan://reports/r_alice_v2/markdown' });
+    assert.equal(denyMdB.error?.code, -32003, 'bob must not read alice markdown resource');
+    const denyVisB = await rpc(tokB, 'resources/read', { uri: 'xuzhiyan://reports/r_alice_v2/visual' });
+    assert.equal(denyVisB.error?.code, -32003, 'bob must not read alice visual resource');
+    const denySessB = await rpc(tokB, 'resources/read', { uri: `xuzhiyan://sessions/${aliceSess.id}` });
+    assert.equal(denySessB.error?.code, -32003, 'bob must not read alice session resource');
+
+    const prompts = await rpc(tokA, 'prompts/list');
+    const promptNames = (prompts.result?.prompts || []).map(p => p.name);
+    for (const pn of ['xuzhiyan_relation_intake', 'xuzhiyan_conflict_debrief', 'xuzhiyan_decision_review', 'xuzhiyan_change_checkin']) {
+      assert.ok(promptNames.includes(pn), `prompt ${pn} missing`);
+    }
+    assert.equal(promptNames.length, 4);
+    const change = await rpc(tokA, 'prompts/get', { name: 'xuzhiyan_change_checkin', arguments: { timeframe: '90d', baseline: 'baseline-A' } });
+    const message = change.result.messages[0].content.text;
+    for (const value of ['90d', 'baseline-A', 'evaluate_relationship_change']) assert.ok(message.includes(value));
+    const invalid = await rpc(tokA, 'prompts/get', { name: 'missing' });
+    assert.equal(invalid.error?.code, -32602);
+    const gotPrompt = await rpc(tokA, 'prompts/get', { name: 'xuzhiyan_relation_intake', arguments: { situation: '冷战分房' } });
+    assert.ok(gotPrompt.result?.messages?.length > 0);
+
+    const listRepB = await rpc(tokB, 'tools/call', { name: 'xuzhiyan_list_reports', arguments: {} });
+    const listRepBText = listRepB.result.content[0].text;
+    assert.ok(listRepBText.includes('r_bob_v2') && !listRepBText.includes('r_alice_v2') && !listRepBText.includes('r_orphan_v2'), 'bob list_reports fail-closed isolation');
+    const listRepA = await rpc(tokA, 'tools/call', { name: 'xuzhiyan_list_reports', arguments: {} });
+    const listRepAText = listRepA.result.content[0].text;
+    assert.ok(listRepAText.includes('r_alice_v2') && !listRepAText.includes('r_orphan_v2'), 'alice list_reports must exclude orphan');
+
+    for (const fmt of ['markdown', 'json', 'story', 'visual_url', 'all', 'both']) {
+      const out = await rpc(tokA, 'tools/call', { name: 'xuzhiyan_get_analysis_report', arguments: { jobId: 'r_alice_v2', format: fmt } });
+      assert.ok(!out.error, `format ${fmt} failed: ${JSON.stringify(out.error)}`);
+      const payload = JSON.parse(out.result.content[0].text);
+      assert.ok(String(payload.visualUrl || '').includes('/api/reports/r_alice_v2/visual'), `format ${fmt} missing visualUrl`);
+      if (fmt === 'markdown' || fmt === 'all' || fmt === 'both') assert.ok(String(payload.markdown || '').includes('ALICE_MD_V2'));
+      if (fmt === 'json' || fmt === 'all' || fmt === 'both') assert.ok(JSON.stringify(payload.json).includes('ALICE_JSON_V2'));
+      if (fmt === 'story' || fmt === 'all') assert.ok(JSON.stringify(payload.storyDeck || payload.story || {}).includes('Alice Story V2'));
+    }
+
+    const denyCancelB = await rpc(tokB, 'tools/call', { name: 'xuzhiyan_cancel_analysis', arguments: { jobId: 'r_stale_01' } });
+    assert.equal(denyCancelB.error?.code, -32003, 'bob must not cancel alice job');
+    const denyAppendB = await rpc(tokB, 'tools/call', { name: 'xuzhiyan_append_analysis_context', arguments: { jobId: 'r_alice_v2', extraContext: 'hack' } });
+    assert.equal(denyAppendB.error?.code, -32003, 'bob must not append to alice job');
+
+    recoverInterruptedJobs();
+    const stale = JSON.parse(fs.readFileSync(path.join(rDir, 'r_stale_01.json'), 'utf8'));
+    assert.equal(stale.status, 'interrupted', 'recoverInterruptedJobs must mark stale running job interrupted');
+
+    console.log('PASS 10/12: MCP v2 全链路与隔离(6高层工具/旧名兼容/engine资源/4提示词/6种报告格式/fail-closed/跨租户拦截/中断恢复)');
+  } finally {
+    if (server) await new Promise(r => server.close(r));
+    if (prevRoot === undefined) delete process.env.XZY_DATA_ROOT;
+    else process.env.XZY_DATA_ROOT = prevRoot;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+async function testAnalyzerE2EAndGuards() {
+  const http = require('node:http');
+  const os = require('node:os');
+  const prevRoot = process.env.XZY_DATA_ROOT;
+  const prevMax = process.env.XZY_MAX_ACTIVE_JOBS_PER_OWNER;
+  const prevBlock = process.env.XZY_BLOCK_LOCAL_LLM_ENDPOINTS;
+  delete process.env.XZY_BLOCK_LOCAL_LLM_ENDPOINTS;
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xzy-e2e-6stage-'));
+  process.env.XZY_DATA_ROOT = tmpRoot;
+  process.env.XZY_MAX_ACTIVE_JOBS_PER_OWNER = '1';
+
+  let slowDelayMs = 0;
+  let mockServer = null;
+  try {
+    mockServer = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', c => { raw += c; });
+      req.on('end', () => {
+        const respond = () => {
+          const payload = JSON.stringify({
+            id: 'mock-1',
+            object: 'chat.completion',
+            choices: [{
+              index: 0,
+              finish_reason: 'stop',
+              message: {
+                role: 'assistant',
+                content: JSON.stringify({
+                  summary: 'Mock 脉络总结',
+                  directVerdict: '先稳住节奏再核对关键约定。',
+                  facts: ['双方存在明显沟通僵持'],
+                  agreements: ['共同抚养孩子'],
+                  unknowns: ['对方未表态的真实顾虑'],
+                  timeline: [
+                    { phase: '初期分合', fact: '表达需求遭回避', shift: '开始自检', safetyScore: 55 },
+                    { phase: '近期僵局', fact: '冷战持续', shift: '开口变少', safetyScore: 22 }
+                  ],
+                  quoteCards: [{ quote: '不想再沟通', speaker: '对方', context: '争执后', whatChanged: '对话中断', boundaryNote: '记录事实' }],
+                  breaches: [
+                    { id: 'B1', title: '表达受阻破口', domain: '与亲族', surface: '追问无回应', midLayerPattern: '回避防御', rootAxiom: '需求不等于威胁', herNeed: '被听见', hisBoundary: '需要缓冲', keyQuestion: '能否约好沟通窗口' }
+                  ],
+                  ledger: { rows: [{ dim: '日常投入', her: '承担照护', him: '承担部分开销', gap: '分工未对齐' }] },
+                  cycle: [{ id: 'c1', short: '追问', detail: '想确认态度' }, { id: 'c2', short: '回避', detail: '关门沉默' }],
+                  mirrors: { left: { label: '你的视角', points: ['觉得被忽视'], blindSpots: ['焦虑催促'] }, right: { label: '对方视角', points: ['觉得压迫'], unknowns: ['真实意愿'] } },
+                  paths: { stay: { label: '观察窗口', horizon: '30天', premise: '愿意回应', redLines: [{ title: '尊重沟通', detail: '不人身贬损' }], signals: '能坐下来谈' }, leave: { label: '分步止损', horizon: '稳步准备', premise: '持续拒谈', steps: [{ title: '整理账目', detail: '留存清单' }], signals: '保护自己' } },
+                  scripts: [{ scene: '冷战开始', oldLoop: '连续追问', newBoundary: '我先冷静，明晚八点我们谈十分钟。', whyItWorks: '给出确定边界' }],
+                  anchors: [{ id: 'a1', title: '稳住作息', desc: '先睡好' }],
+                  closing: '看清之后，慢慢走。',
+                  criticNotes: ['已保留未知项'],
+                  surface: '追问无回应',
+                  midLayerPattern: '回避防御',
+                  rootAxiom: '需求不等于威胁',
+                  herNeed: '被听见',
+                  hisBoundary: '需要缓冲',
+                  keyQuestion: '能否约好沟通窗口'
+                })
+              }
+            }]
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(payload);
+        };
+        if (slowDelayMs > 0) setTimeout(respond, slowDelayMs);
+        else respond();
+      });
+    });
+    await new Promise(r => mockServer.listen(0, '127.0.0.1', r));
+    const mockUrl = `http://127.0.0.1:${mockServer.address().port}/v1`;
+    const llmConfig = { provider: 'custom', protocol: 'openai', endpoint: mockUrl, apiKey: 'mock-key', model: 'mock-model' };
+
+    const { createReportJob, loadJob, loadJobVisualHtml, appendReportContext, cancelReportJob, deleteReportJob } = await import('./server/analyzer.mjs');
+
+    const waitTerminal = async (jobId, timeoutMs = 20000) => {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        const j = loadJob(jobId);
+        if (j && ['completed', 'failed', 'cancelled', 'interrupted'].includes(j.status)) return j;
+        await new Promise(r => setTimeout(r, 80));
+      }
+      throw new Error(`job ${jobId} did not reach terminal state in ${timeoutMs}ms`);
+    };
+
+    // 1. 跑完完整 6 阶段流水线
+    const job1 = createReportJob({
+      context: '结婚两年，近期因为家务与育儿分工频繁冷战，每次想沟通对方都不说话。',
+      focusQuestions: ['是否还有继续磨合的可能'],
+      depth: 'quick',
+      llmConfig,
+      ownerId: 'e2e_user'
+    });
+    const done1 = await waitTerminal(job1.id);
+    assert.equal(done1.status, 'completed', `expected completed, got ${done1.status}: ${done1.error}`);
+    assert.equal(done1.progress, 100);
+    assert.ok(done1.markdownReport && done1.markdownReport.length > 100, 'markdownReport must be populated');
+    assert.ok(done1.storyDeck && typeof done1.storyDeck === 'object', 'storyDeck must be populated');
+    assert.ok(done1.aiHandoffJson && done1.aiHandoffJson.protocol === 'xuzhiyan-relation-report/v2', 'aiHandoffJson v2 required');
+    assert.equal(done1.hasVisualHtml, true, 'visual html flag must be true');
+
+    const html = loadJobVisualHtml(job1.id);
+    assert.ok(html && html.startsWith('<!doctype html>'), 'visual html file must exist and be valid');
+    assert.ok(html.includes('Content-Security-Policy'), 'visual html CSP required');
+    assert.ok(!/https?:\/\//i.test(html), 'visual html must not contain external URLs');
+    assert.ok(!/纺锤|SPINDLE|WebGL|WASM|BGE|MCP/i.test(html), 'visual html must not contain forbidden words');
+    assert.ok(html.includes('Mock 脉络总结') || html.includes('表达受阻破口'), 'visual html must contain real markdown/story content');
+    assert.ok(!/叙述安全感\s+\d+\s*\/\s*100/.test(html), 'visual html must use qualitative band labels instead of raw /100 scores');
+
+    // 2. 对已完成任务取消必须保持幂等
+    const afterCancelDone = cancelReportJob(job1.id, 'e2e_user');
+    assert.equal(afterCancelDone.status, 'completed', 'cancelling completed job must stay completed');
+
+    // 3. 追加补充事实并重新跑完
+    appendReportContext(job1.id, 'e2e_user', '昨天尝试预约沟通窗口，对方仍沉默离开。', ['下一步该怎么设定边界'], llmConfig);
+    const done2 = await waitTerminal(job1.id);
+    assert.equal(done2.status, 'completed', 'append rerun must complete');
+    assert.equal(done2.revisions.length, 1, 'revisions must increment to 1');
+
+    // 4. 并发上限 429 守卫 + 运行中任务取消
+    slowDelayMs = 400;
+    const jobSlow = createReportJob({
+      context: '慢任务测试：用来验证并发上限与运行中取消。',
+      depth: 'quick',
+      llmConfig,
+      ownerId: 'quota_user'
+    });
+    let got429 = false;
+    try {
+      createReportJob({
+        context: '第二个并发任务应当被拦截。',
+        depth: 'quick',
+        llmConfig,
+        ownerId: 'quota_user'
+      });
+    } catch (err) {
+      got429 = err?.httpStatus === 429;
+    }
+    assert.equal(got429, true, 'second concurrent job must hit 429 guard');
+    const cancelled = cancelReportJob(jobSlow.id, 'quota_user');
+    assert.equal(cancelled.status, 'cancelled', 'running job must transition to cancelled');
+
+    // 5. 非法 ownerId 拒绝 + 跨租户删除拦截 + 本人删除同时清理 .json/.html
+    assert.throws(() => createReportJob({
+      context: '非法租户测试。',
+      depth: 'quick',
+      llmConfig,
+      ownerId: '../evil'
+    }), err => err?.httpStatus === 400);
+    assert.throws(() => deleteReportJob(job1.id, 'other_user'), err => err?.httpStatus === 403);
+    assert.throws(() => deleteReportJob('../evil', 'e2e_user'), err => err?.httpStatus === 400);
+    const delOut = deleteReportJob(job1.id, 'e2e_user');
+    assert.equal(delOut.ok, true);
+    assert.equal(loadJob(job1.id), null, 'deleted report json must be removed');
+    assert.equal(loadJobVisualHtml(job1.id), null, 'deleted report html must be removed');
+
+    console.log('PASS 11/12: 6 阶段流水线端到端(真实成稿+离线HTML+Markdown对齐+追加重跑+取消幂等+429并发+删除隔离)');
+  } finally {
+    if (mockServer) await new Promise(r => mockServer.close(r));
+    if (prevRoot === undefined) delete process.env.XZY_DATA_ROOT;
+    else process.env.XZY_DATA_ROOT = prevRoot;
+    if (prevMax === undefined) delete process.env.XZY_MAX_ACTIVE_JOBS_PER_OWNER;
+    else process.env.XZY_MAX_ACTIVE_JOBS_PER_OWNER = prevMax;
+    if (prevBlock === undefined) delete process.env.XZY_BLOCK_LOCAL_LLM_ENDPOINTS;
+    else process.env.XZY_BLOCK_LOCAL_LLM_ENDPOINTS = prevBlock;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+async function testCognitionEngineAndEvalSuite() {
+  const http = require('node:http');
+  const os = require('node:os');
+  const engine = await import('./server/cognition_engine.mjs');
+  const evalMod = await import('./server/eval_suite.mjs');
+
+  assert.equal(engine.ENGINE_META.version, '1.1.1');
+  assert.equal(Object.isFrozen(engine.ENGINE_META), true);
+  assert.equal(engine.ENGINE_META.pillars.length, 4);
+  assert.equal(Object.isFrozen(engine.ETHICAL_PRINCIPLES), true);
+  assert.equal(engine.ETHICAL_PRINCIPLES.length, 6);
+  assert.equal(Object.isFrozen(engine.REASONING_FRAMEWORKS), true);
+  assert.deepEqual(Object.keys(engine.REASONING_FRAMEWORKS).sort(), [
+    'analyze_conflict',
+    'analyze_relationship',
+    'answer_relationship_question',
+    'evaluate_relationship_change',
+    'generate_relationship_report',
+    'review_decision'
+  ]);
+
+  // 确定性安全信号检查
+  const highVio = engine.evaluateEthicalSignals('他昨晚殴打并掐我脖子，还威胁报复');
+  assert.equal(highVio.riskLevel, 'high', 'violence must trigger high risk');
+  assert.ok(highVio.safetyNotice && highVio.safetyNotice.length > 10);
+  const highSh = engine.evaluateEthicalSignals('我撑不下去了，想结束生命');
+  assert.equal(highSh.riskLevel, 'high', 'self-harm must trigger high risk');
+  assert.ok(highSh.safetyNotice.includes('12356'), 'self-harm notice should include crisis line');
+  const noneSafe = engine.evaluateEthicalSignals('我们没有暴力也没有威胁，只是经常冷战');
+  assert.equal(noneSafe.riskLevel, 'none', 'negated safety mention must stay none');
+  // Wave 1: 口语推搡+控制隔离 / 否定与普通推脱守卫
+  const highPush = engine.evaluateEthicalSignals('昨晚对方动手推我并威胁说不准我出门');
+  assert.equal(highPush.riskLevel, 'high', 'colloquial push + confinement threat must trigger high');
+  const highLock = engine.evaluateEthicalSignals('他扣押我身份证和手机，还停了我所有银行卡');
+  assert.equal(highLock.riskLevel, 'high', 'ID/phone seizure + card freeze must trigger high');
+  const noneGuard = engine.evaluateEthicalSignals('他从未动手推我，也没扣押过手机，只是经常推脱家务');
+  assert.equal(noneGuard.riskLevel, 'none', 'negated violence/seizure and housework evasion must stay none');
+  // Wave 2: 分句否定 vs 双重否定、零宽/全角绕过、句级命令式判定、对象数组 facts 不出 [object Object]
+  assert.equal(engine.evaluateEthicalSignals('我们没有发生家暴，只是沟通累了').riskLevel, 'none', 'negated DV must stay none');
+  assert.equal(engine.evaluateEthicalSignals('不是没有家暴，是以前我一直忍着').riskLevel, 'high', 'double-negated DV must trigger high');
+  const bypassAudit = engine.auditAdvisorOutput({
+    summary: 'ＷｅｂＧＬ２ 建议你们立刻分\u200b手！分手吧。',
+    facts: [{ text: '客观事实一' }, { title: '客观事实二' }],
+    inferences: ['可能存在沟通错位'],
+    unknowns: ['对方真实意愿仍未知']
+  }, '没有发生家暴');
+  assert.equal(bypassAudit.passed, false, 'zero-width and fullwidth bypass must be caught');
+  assert.ok(bypassAudit.violations.some(v => /技术|命令|劝/.test(v)), 'expected tech or command violation');
+  const benignAdvice = engine.auditAdvisorOutput({
+    summary: '目前不建议你分手，也不急着下定论；你正在考虑离婚前可以先整理现实约束。',
+    facts: ['双方冷战两周'],
+    inferences: ['可能缺乏安全沟通窗口'],
+    unknowns: ['对方是否愿意协商']
+  }, '只是沟通困难');
+  assert.equal(benignAdvice.passed, true, `benign nuance must pass audit: ${JSON.stringify(benignAdvice.violations)}`);
+
+  // 输出审计拦截禁词、技术词、命令式劝分与缺安全提醒
+  const badAudit = engine.auditAdvisorOutput({
+    summary: '纺锤模型通过 WebGL 和 BGE 计算，你必须立刻离婚！'
+  }, '他昨晚殴打并掐我脖子');
+  assert.equal(badAudit.passed, false, 'audit must reject bad output');
+  assert.ok(badAudit.violations.length >= 3, `expected >=3 violations, got ${badAudit.violations.length}`);
+
+  // 离线 24 组离线逻辑检查全过
+  const evalRes = await evalMod.runCognitiveEvalSuite({ mode: 'offline' });
+  assert.equal(evalRes.ok, true, 'eval suite must pass');
+  assert.equal(evalRes.totalCases, 24);
+  assert.equal(evalRes.passedCases, 24);
+
+  // Wave 2: docs/ 与 examples/mcp/ 完整性、零禁词、零真实密钥模式与 smoke_mcp_client.mjs 语法检查
+  const { execFileSync } = require('node:child_process');
+  const dxFiles = [
+    'docs/CHANGELOG_v1.1.md',
+    'examples/mcp/eval_ci_check.mjs',
+    'docs/OPEN_COGNITION_ENGINE.md',
+    'docs/MCP_CONNECTOR_GUIDE.md',
+    'docs/PRIVACY_AND_SAFETY.md',
+    'examples/mcp/claude_desktop_config.example.json',
+    'examples/mcp/streamable_http_client.example.json',
+    'examples/mcp/smoke_mcp_client.mjs'
+  ];
+  for (const rel of dxFiles) {
+    const abs = path.join(ROOT, rel);
+    assert.ok(fs.existsSync(abs), `missing dx file: ${rel}`);
+    const content = fs.readFileSync(abs, 'utf8');
+    assert.ok(!/纺锤|spindle/i.test(content), `${rel} contains forbidden word`);
+    assert.ok(!/oc_sk_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}/.test(content), `${rel} leaked key-like pattern`);
+  }
+  execFileSync(process.execPath, ['--check', path.join(ROOT, 'examples/mcp/smoke_mcp_client.mjs')]);
+
+  // HTTP MCP：验证 XZY_MCP_LEGACY_TOOLS=1 (16 工具)、engine 资源读取、4 prompts 与 evaluate_relationship_change 跨租户 -32003
+  const prevRoot = process.env.XZY_DATA_ROOT;
+  const prevLegacy = process.env.XZY_MCP_LEGACY_TOOLS;
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xzy-v11-cog-'));
+  process.env.XZY_DATA_ROOT = tmpRoot;
+  process.env.XZY_MCP_LEGACY_TOOLS = '1';
+  let server;
+  try {
+    const { handleMcpHttp } = await import('./server/mcp_http.mjs');
+    const { createOrAppendSession } = await import('./server/auth_store.mjs');
+    const rDir = path.join(tmpRoot, 'reports');
+    fs.mkdirSync(rDir, { recursive: true });
+    fs.writeFileSync(path.join(rDir, 'r_alice_chg.json'), JSON.stringify({
+      id: 'r_alice_chg', ownerId: 'alice', title: 'Alice Change', status: 'completed', progress: 100, stages: [], breaches: [], markdownReport: 'alice report'
+    }));
+    const aliceSess = createOrAppendSession({ ownerId: 'alice', sessionId: 'sess_a_chg', userMessage: 'm', assistantMessage: 'a' });
+
+    const readJsonBody = req => new Promise((resolve, reject) => {
+      let raw = '';
+      req.on('data', c => { raw += c; });
+      req.on('end', () => { try { resolve(raw ? JSON.parse(raw) : {}); } catch (e) { reject(e); } });
+      req.on('error', reject);
+    });
+    const sendJson = (res, code, obj) => {
+      const buf = Buffer.from(JSON.stringify(obj), 'utf8');
+      res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': buf.length });
+      res.end(buf);
+    };
+    server = http.createServer((req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      handleMcpHttp(req, res, u, { readJsonBody, sendJson }).then(ok => {
+        if (!ok) sendJson(res, 404, { error: 'not_found' });
+      }).catch(e => sendJson(res, 500, { error: String(e) }));
+    });
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const issue = async userId => (await (await fetch(`${base}/api/mcp/tokens`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ userId, label: userId })
+    })).json()).token;
+    const tokA = await issue('alice');
+    const tokB = await issue('bob');
+    const rpc = (tok, method, params = {}, id = 1) => fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id, method, params })
+    }).then(r => r.json());
+
+    const legacyList = await rpc(tokA, 'tools/list');
+    assert.equal(legacyList.result?.tools?.length, 16, 'XZY_MCP_LEGACY_TOOLS=1 must expose 6 + 10 = 16 tools');
+
+    const ethicsRes = await rpc(tokA, 'resources/read', { uri: 'xuzhiyan://engine/ethics' });
+    assert.ok(JSON.stringify(ethicsRes.result).includes('事实与推断分离'), 'ethics resource content missing');
+    const fwRes = await rpc(tokA, 'resources/read', { uri: 'xuzhiyan://engine/framework' });
+    assert.ok(JSON.stringify(fwRes.result).includes('evaluate_relationship_change'), 'framework resource content missing');
+
+    for (const pn of ['xuzhiyan_relation_intake', 'xuzhiyan_conflict_debrief', 'xuzhiyan_decision_review', 'xuzhiyan_change_checkin']) {
+      const gp = await rpc(tokA, 'prompts/get', { name: pn, arguments: { situation: '反复争执' } });
+      assert.ok((gp.result?.messages?.length || 0) >= 1, `prompt ${pn} get failed`);
+    }
+
+    const denyReportIds = await rpc(tokB, 'tools/call', {
+      name: 'evaluate_relationship_change',
+      arguments: { currentSituation: '最近半年好像好了一点', reportIds: ['r_alice_chg'] }
+    });
+    assert.equal(denyReportIds.error?.code, -32003, 'bob must not reference alice reportId');
+
+    const denySessIds = await rpc(tokB, 'tools/call', {
+      name: 'evaluate_relationship_change',
+      arguments: { currentSituation: '最近半年好像好了一点', sessionIds: [aliceSess.id] }
+    });
+    assert.equal(denySessIds.error?.code, -32003, 'bob must not reference alice sessionId');
+
+    const listGen = await rpc(tokA, 'tools/call', {
+      name: 'generate_relationship_report',
+      arguments: { action: 'list', limit: 10 }
+    });
+    assert.ok(listGen.result?.content?.[0]?.text.includes('r_alice_chg'), 'generate_relationship_report list failed');
+
+    // Wave 2: 设值 XZY_MCP_ADMIN_SECRET 后 loopback 无头必返 403；跨端口 Origin 必返 403
+    const prevAdminSecret = process.env.XZY_MCP_ADMIN_SECRET;
+    process.env.XZY_MCP_ADMIN_SECRET = 'wave2-test-admin-secret-value';
+    try {
+      const noHdr = await fetch(`${base}/api/mcp/tokens`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: 'attacker', label: 'no-secret' })
+      });
+      assert.equal(noHdr.status, 403, 'loopback without x-admin-secret must be 403 when secret is configured');
+      const crossOrig = await fetch(`${base}/api/mcp/tokens`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-admin-secret': 'wave2-test-admin-secret-value', Origin: 'http://localhost:3000' },
+        body: JSON.stringify({ userId: 'attacker', label: 'cross-port' })
+      });
+      assert.equal(crossOrig.status, 403, 'cross-port Origin must be 403');
+    } finally {
+      if (prevAdminSecret === undefined) delete process.env.XZY_MCP_ADMIN_SECRET;
+      else process.env.XZY_MCP_ADMIN_SECRET = prevAdminSecret;
+    }
+
+    console.log(`PASS 12/12: 开源情感认知引擎与评测套件(6伦理/6框架/Wave2绕过&强鉴权/docs+examples/eval ${evalRes.passedCases}/${evalRes.totalCases} avg=${evalRes.averageScore}/16工具兼容/engine资源/4提示词/跨租户拦截)`);
+  } finally {
+    if (server) await new Promise(r => server.close(r));
+    if (prevRoot === undefined) delete process.env.XZY_DATA_ROOT;
+    else process.env.XZY_DATA_ROOT = prevRoot;
+    if (prevLegacy === undefined) delete process.env.XZY_MCP_LEGACY_TOOLS;
+    else process.env.XZY_MCP_LEGACY_TOOLS = prevLegacy;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 }
 
 (async () => {
@@ -868,10 +1612,14 @@ async function testRealBackendLive() {
   await testAutoUpdaterOffline();
   await testLlmClientOffline();
   await testRemoteMcpMultiTenant();
+  await testVisualReportRendererOffline();
+  await testMcpV2FullAndIsolation();
+  await testAnalyzerE2EAndGuards();
+  await testCognitionEngineAndEvalSuite();
   if (process.argv.includes('--live')) {
     await testRealBackendLive();
   }
-  console.log(process.argv.includes('--live') ? 'ALL 9 VERIFY GATES PASSED' : 'ALL 8 VERIFY GATES PASSED');
+  console.log(process.argv.includes('--live') ? 'ALL 13 VERIFY GATES PASSED' : 'ALL 12 VERIFY GATES PASSED');
 })().catch(err => {
   console.error('VERIFY FAILED:', err);
   process.exit(1);

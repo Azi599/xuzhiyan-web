@@ -1,23 +1,46 @@
-// 许知言本地后台服务：静态托管 + 自动拉起真实许知言 v3.2.3 Python 内核 + 流式问答 + 深度脉络分析
+import { auditFailure, problem } from './store_io.mjs';
+// 许知言本地后台服务：静态托管 + 自动拉起真实许知言 v3.2.4 Python 内核 + 流式问答 + 深度脉络分析
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { getKnowledgeIndex } from './kb_index.mjs';
-import { createReportJob, listJobs, loadJob, subscribeJob } from './analyzer.mjs';
-import { scheduleBackgroundAutoUpdate, readUpdateStatus } from './auto_update.mjs';
 import {
-  normalizeLlmConfig,
+  createReportJob, reportAvailability, reportSummary,
+  listJobs,
+  loadJob,
+  subscribeJob,
+  recoverInterruptedJobs,
+  appendReportContext,
+  cancelReportJob,
+  deleteReportJob,
+  loadJobVisualHtml,
+  requireReportOwner
+} from './analyzer.mjs';
+import { scheduleBackgroundAutoUpdate, readUpdateStatus, recoverPendingInstall, sourceHash } from './auto_update.mjs';
+import {
+  normalizeLlmConfig, checkOfficialHealth,
   callOfficialTerminal,
   streamCustomLlm,
   testLlmConfig
 } from './llm_client.mjs';
 import { handleMcpHttp } from './mcp_http.mjs';
-import { DEFAULT_LOCAL_OWNER, createOrAppendSession } from './auth_store.mjs';
+import { DEFAULT_LOCAL_OWNER, beginSessionTurn, authenticateBearer } from './auth_store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, '..');
+if (recoverPendingInstall(WEB_ROOT)) {
+  throw new Error('已恢复上次安装，请重新启动');
+}
+const runningRelease=JSON.parse(fs.readFileSync(path.join(WEB_ROOT,'version.json'),'utf8'));
+const assets=new Map(['index.html','styles.css','app.js','graph_engine.js','graph_data.js','graph_kernel_loader.js','graph_kernel.wasm','version.json'].map(name=>{
+  const src=path.join(WEB_ROOT,name);
+  if(fs.lstatSync(src).isSymbolicLink())throw new Error('无法读取站点资源');
+  const bytes=fs.readFileSync(src);
+  if(runningRelease.files?.[name] && runningRelease.files[name]!==sourceHash(name,bytes))throw new Error('站点文件与当前构建不一致');
+  return [name,bytes];
+}));
 const PORT = Number(process.env.PORT || 18790);
 const HOST = process.env.HOST || '127.0.0.1';
 const ADVISOR_PORT = Number(process.env.XZY_ADVISOR_PORT || 18791);
@@ -98,31 +121,68 @@ const MIME = {
 let advisorChild = null;
 let advisorHealthCache = { at: 0, data: null };
 
+const USER_ENV_CACHE_TTL_MS = 60_000;
+const userEnvCache = new Map(); // name -> { value, at }
+const WARM_USER_ENV_NAMES = ['XZY_LLM_API_KEY', 'OPENAI_API_KEY', 'XZY_LLM_ENDPOINT', 'OPENAI_BASE_URL'];
+
+function warmUserEnvCache() {
+  if (process.platform !== 'win32') return;
+  const missing = WARM_USER_ENV_NAMES.filter(n => !String(process.env[n] || '').trim());
+  if (!missing.length) return;
+  const now = Date.now();
+  try {
+    const namesLiteral = missing.map(n => `'${n}'`).join(',');
+    const script = `$o=@{}; foreach($k in @(${namesLiteral})){ $o[$k]=[Environment]::GetEnvironmentVariable($k,'User') }; $o | ConvertTo-Json -Compress`;
+    const out = execFileSync('pwsh', ['-NoProfile', '-Command', script], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2500,
+      windowsHide: true
+    }).trim();
+    const parsed = out ? JSON.parse(out) : {};
+    for (const name of missing) {
+      userEnvCache.set(name, { value: String(parsed?.[name] || '').trim(), at: now });
+    }
+  } catch {
+    for (const name of missing) {
+      userEnvCache.set(name, { value: '', at: now });
+    }
+  }
+}
+
 function readEnvWithUserFallback(names) {
   for (const name of names) {
     const val = String(process.env[name] || '').trim();
     if (val) return val;
   }
   if (process.platform === 'win32') {
+    const now = Date.now();
     for (const name of names) {
+      const cached = userEnvCache.get(name);
+      if (cached && now - cached.at < USER_ENV_CACHE_TTL_MS) {
+        if (cached.value) return cached.value;
+        continue;
+      }
+      let val = '';
       try {
-        const val = execFileSync('pwsh', [
+        val = execFileSync('pwsh', [
           '-NoProfile', '-Command',
           `[Environment]::GetEnvironmentVariable("${name}","User")`
-        ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-        if (val) return val;
+        ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true }).trim();
       } catch {}
+      userEnvCache.set(name, { value: val, at: now });
+      if (val) return val;
     }
   }
   return '';
 }
 
 function resolveApiKey() {
-  return readEnvWithUserFallback(['XZY_LLM_API_KEY', 'OPENAI_API_KEY', 'DSH_VICP_ASTRA_KEY']);
+  return readEnvWithUserFallback(['XZY_LLM_API_KEY', 'OPENAI_API_KEY']);
 }
 
 function resolveLlmEndpoint() {
-  const direct = readEnvWithUserFallback(['XZY_LLM_ENDPOINT', 'XZY_ASTRA_ENDPOINT']);
+  const direct = readEnvWithUserFallback(['XZY_LLM_ENDPOINT']);
   if (direct) return direct;
   const base = readEnvWithUserFallback(['OPENAI_BASE_URL']).replace(/\/+$/, '');
   if (base) return base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
@@ -130,7 +190,7 @@ function resolveLlmEndpoint() {
 }
 
 function resolveLlmModel() {
-  return readEnvWithUserFallback(['XZY_LLM_MODEL', 'XZY_ASTRA_MODEL']) || 'gpt-4o-mini';
+  return readEnvWithUserFallback(['XZY_LLM_MODEL']) || 'gpt-4o-mini';
 }
 
 function findPythonExecutable() {
@@ -195,12 +255,44 @@ function stopAdvisorBridge() {
   }
 }
 
+let shuttingDown = false;
+function gracefulShutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  stopAdvisorBridge();
+  const forceTimer = setTimeout(() => process.exit(0), 2000);
+  forceTimer.unref?.();
+  try {
+    if (typeof server !== 'undefined' && server && server.listening) {
+      server.closeAllConnections?.();
+      server.close(() => {
+        clearTimeout(forceTimer);
+        process.exit(0);
+      });
+      return;
+    }
+  } catch {}
+  clearTimeout(forceTimer);
+  process.exit(0);
+}
+
 process.on('exit', stopAdvisorBridge);
 for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.on(sig, () => { stopAdvisorBridge(); process.exit(0); });
+  process.on(sig, gracefulShutdown);
+}
+
+let officialProbe;
+function officialStatus(){
+  if (!officialProbe || Date.now()-officialProbe.at>10000) {
+    officialProbe={at:Date.now(),value:checkOfficialHealth(1800)};
+  }
+  return officialProbe.value;
 }
 
 async function fetchAdvisorHealth(force = false) {
+  if (process.env.XZY_DISABLE_ADVISOR === '1' && !process.env.XZY_ADVISOR_URL) {
+    return { ready: false, version: null, graph: null };
+  }
   const now = Date.now();
   if (!force && advisorHealthCache.data && now - advisorHealthCache.at < 2500) {
     return advisorHealthCache.data;
@@ -232,6 +324,9 @@ async function fetchAdvisorHealth(force = false) {
 }
 
 async function prepareViaRealBackend(payload) {
+  if (process.env.XZY_DISABLE_ADVISOR === '1' && !process.env.XZY_ADVISOR_URL) {
+    return null;
+  }
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), 20000);
   try {
@@ -251,15 +346,38 @@ async function prepareViaRealBackend(payload) {
   }
 }
 
-function setCors(res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
+function isStrictSameOriginLoopback(origin, hostHeader) {
+  const rawOrigin = String(origin || '').trim();
+  const rawHost = String(hostHeader || '').trim();
+  if (!rawOrigin || !rawHost) return false;
+  try {
+    const u = new URL(rawOrigin);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const hostname = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (hostname !== '127.0.0.1' && hostname !== 'localhost' && hostname !== '::1') return false;
+    return u.host.toLowerCase() === rawHost.toLowerCase();
+  } catch {
+    return false;
+  }
 }
 
-function sendJson(res, status, obj) {
-  setCors(res);
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+function setCors(req, res) {
+  const origin = String(req?.headers?.origin || '').trim();
+  if (origin && isStrictSameOriginLoopback(origin, req?.headers?.host)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Authorization');
+}
+
+function sendJson(res, status, obj, req = null) {
+  if (req) setCors(req, res);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff'
+  });
   res.end(JSON.stringify(obj));
 }
 
@@ -267,28 +385,49 @@ function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let settled = false;
     req.on('data', c => {
+      if (settled) return;
       size += c.length;
       if (size > 2 * 1024 * 1024) {
+        settled = true;
+        const err = new Error('请求体过大');
+        err.code = 'ERR_BODY_TOO_LARGE';
+        err.httpStatus = 413;
+        err.statusCode = 413;
+        reject(err);
         req.destroy();
-        reject(new Error('请求体过大'));
         return;
       }
       chunks.push(c);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       try {
         const raw = Buffer.concat(chunks).toString('utf8');
         resolve(raw ? JSON.parse(raw) : {});
       } catch {
-        reject(new Error('无效的 JSON 请求体'));
+        const err = new SyntaxError('无效的 JSON 请求体');
+        err.httpStatus = 400;
+        err.statusCode = 400;
+        reject(err);
       }
     });
-    req.on('error', reject);
+    req.on('error', err => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
 function sseFrame(event, data) {
+  // Old readers stop only on done/error. The canonical file is never rewritten.
+  if (process.env.XZY_COMPAT_102==='1' && (event==='cancelled'||event==='interrupted')) {
+    data={...data,originalStatus:data?.status||event,status:'failed',error:data?.error||(event==='cancelled'?'任务已取消':'任务已中断')};
+    event='error';
+  }
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
@@ -331,11 +470,41 @@ async function handleAskStream(req, res) {
   const body = await readJsonBody(req);
   const query = String(body.query || '').trim();
   if (!query) return sendJson(res, 400, { ok: false, error: '问题不能为空' });
+  const ownerId = await resolveReportOwner(req);
+  if (!ownerId) return sendJson(res, 401, { ok: false, error: '未授权访问' });
   const chatMode = body.chat_mode !== false && body.mode !== 'deep';
-  const history = Array.isArray(body.history) ? body.history.slice(-12) : [];
-  const sessionSummary = String(body.session_summary || '').trim();
+  let history = Array.isArray(body.history) ? body.history.slice(-12) : [];
+  let sessionSummary = String(body.session_summary || '').trim();
   const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : null;
-  const llmCfg = normalizeLlmConfig(body.llmConfig, true);
+  let llmCfg;
+  try { llmCfg=normalizeLlmConfig(body.llmConfig,true); }
+  catch { throw problem('请检查接口设置',400,-32602); }
+  const turn=beginSessionTurn({
+    ownerId,sessionId:sessionId||undefined,operationId:body.operationId||req.headers['idempotency-key'],
+    intent:['web',query,chatMode,llmCfg.provider], expectedMessages:body.expectedMessages,query
+  });
+  if (turn.session) {
+    history=turn.session.messages.slice(-12);
+    sessionSummary=turn.session.sessionSummary||'';
+  }
+  const finish=(text,route,summary,source)=>{
+    if (clientCtrl.signal.aborted || res.destroyed || res.writableEnded) return;
+    const reply=String(text||'').trim();
+    if (!reply) throw problem('未收到有效回答',502,-32010);
+    const fields={category:route.category||'',subCategory:route.subCategory||'',sessionSummary:summary};
+    const result={reply,...route,sessionSummary:summary,retrievalSource:source,
+      saved:true,messageCount:(turn.session?.messages.length||0)+2};
+    let payload;
+    try { payload=turn.commit(reply,fields,result); }
+    catch(err){
+      auditFailure('chat.commit',err);
+      res.write(sseFrame('error',{error:'本次回答未能保存，请保留文字后重试',saved:false}));
+      res.end();
+      return;
+    }
+    res.write(sseFrame('done',payload));
+    res.end();
+  };
 
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -345,30 +514,48 @@ async function handleAskStream(req, res) {
   });
 
   const clientCtrl = new AbortController();
-  res.on('close', () => {
+  const abortClient = () => {
     if (!res.writableEnded) clientCtrl.abort();
-  });
+  };
+  req.once('aborted', abortClient);
+  res.once('close', abortClient);
+  res.once('error', abortClient);
 
   try {
+    if (turn.replay) {
+      res.write(sseFrame('done',turn.replay));
+      res.end();
+      return;
+    }
     const kb = await getKnowledgeIndex();
 
     // 默认路径：直接调用许知言官方服务器桌面接口（零密钥、无需小程序环境）
     if (llmCfg.provider === 'official') {
       let ticks = 0;
-      res.write(sseFrame('thinking', { ticks }));
+      if (!res.destroyed && !res.writableEnded) {
+        try { res.write(sseFrame('thinking', { ticks })); } catch { clientCtrl.abort(); }
+      }
       const hb = setInterval(() => {
-        if (!res.writableEnded && !clientCtrl.signal.aborted) {
-          ticks++;
+        if (res.destroyed || res.writableEnded || clientCtrl.signal.aborted) {
+          clearInterval(hb);
+          return;
+        }
+        ticks++;
+        try {
           res.write(sseFrame('thinking', { ticks }));
+        } catch {
+          clearInterval(hb);
+          clientCtrl.abort();
         }
       }, 1000);
+      hb.unref?.();
 
       let official = null;
       try {
         official = await callOfficialTerminal({
           query,
           history,
-          sessionSummary,
+          sessionSummary,chatMode,
           signal: clientCtrl.signal
         });
       } finally {
@@ -422,29 +609,7 @@ async function handleAskStream(req, res) {
         if (i + chunkSize < replyText.length) await sleep(10);
       }
 
-      if (!res.writableEnded) {
-        let savedSessionId = sessionId;
-        try {
-          const saved = createOrAppendSession({
-            ownerId: DEFAULT_LOCAL_OWNER,
-            sessionId: sessionId || undefined,
-            userMessage: query,
-            assistantMessage: replyText.trim(),
-            category: route.category,
-            subCategory: route.subCategory,
-            sessionSummary: cleanOut(official.sessionSummary || sessionSummary)
-          });
-          savedSessionId = saved?.id || savedSessionId;
-        } catch {}
-        res.write(sseFrame('done', {
-          reply: replyText.trim(),
-          ...route,
-          sessionId: savedSessionId,
-          sessionSummary: cleanOut(official.sessionSummary || sessionSummary),
-          retrievalSource: metaPayload.retrievalSource
-        }));
-        res.end();
-      }
+      finish(replyText,route,cleanOut(official.sessionSummary||sessionSummary),metaPayload.retrievalSource);
       return;
     }
 
@@ -527,15 +692,7 @@ ${evidenceBlock || '- 起点 W：选择去爱（自由选择与边界）'}`;
       const safeDirect = cleanOut(directText);
       res.write(sseFrame('tree_bloom', routeFallback));
       res.write(sseFrame('delta', { text: safeDirect }));
-      if (!res.writableEnded) {
-        res.write(sseFrame('done', {
-          reply: safeDirect,
-          ...routeFallback,
-          sessionSummary: outSummary,
-          retrievalSource: metaPayload.retrievalSource
-        }));
-        res.end();
-      }
+      finish(safeDirect,routeFallback,outSummary,metaPayload.retrievalSource);
       return;
     }
 
@@ -602,46 +759,181 @@ ${evidenceBlock || '- 起点 W：选择去爱（自由选择与边界）'}`;
       if (rest) emitBody(rest);
     }
 
-    if (!res.writableEnded) {
-      let savedSessionId = sessionId;
-      try {
-        const saved = createOrAppendSession({
-          ownerId: DEFAULT_LOCAL_OWNER,
-          sessionId: sessionId || undefined,
-          userMessage: query,
-          assistantMessage: reply.trim(),
-          category: finalRoute.category,
-          subCategory: finalRoute.subCategory,
-          sessionSummary: outSummary
-        });
-        savedSessionId = saved?.id || savedSessionId;
-      } catch {}
-      res.write(sseFrame('done', {
-        reply: reply.trim(),
-        ...finalRoute,
-        sessionId: savedSessionId,
-        sessionSummary: outSummary,
-        retrievalSource: metaPayload.retrievalSource
-      }));
-      res.end();
-    }
+    finish(reply,finalRoute,outSummary,metaPayload.retrievalSource);
   } catch (err) {
     if (!clientCtrl.signal.aborted && !res.writableEnded) {
-      res.write(sseFrame('error', { error: cleanOut(err?.message || String(err)) }));
+      auditFailure('chat.incomplete',err);
+      res.write(sseFrame('error',{error:err.httpStatus ? cleanOut(err.message) : '回答中断，请重试'}));
       res.end();
     }
+  } finally {
+    turn.close();
+  }
+}
+
+function isLoopbackReq(req) {
+  const addr = String(req?.socket?.remoteAddress || '');
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+async function resolveReportOwner(req) {
+  const authHeader = String(req.headers.authorization || '').trim();
+  if (authHeader) {
+    try {
+      const auth = await authenticateBearer(authHeader);
+      return auth?.userId || null;
+    } catch {
+      return null;
+    }
+  }
+  const origin = String(req.headers.origin || '').trim();
+  if (origin && !isStrictSameOriginLoopback(origin, req.headers.host)) {
+    return null;
+  }
+  return isLoopbackReq(req) ? DEFAULT_LOCAL_OWNER : null;
+}
+
+const DEFAULT_EXPORT_SAFETY_NOTICE = '重要提醒：如果关系中存在人身安全、威胁、控制、跟踪或暴力风险，请优先联系可信赖的人、当地紧急服务或专业机构，保留必要证据并确保自身安全。';
+const EXPORT_SENSITIVE_KEYS = new Set([
+  'ownerId', 'userId', 'apiKey', 'apikey', 'llmConfig', '_llmConfig',
+  'secret', 'token', 'accessToken', 'refreshToken', 'authorization',
+  'password', 'visualHtml', 'cookie', 'customHeaders', 'headers'
+]);
+
+function stripSensitiveDeep(value, depth = 0) {
+  if (depth > 16 || value === null || value === undefined) return value;
+  if (typeof value === 'string') return cleanOut(value);
+  if (Array.isArray(value)) return value.map(item => stripSensitiveDeep(item, depth + 1));
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (EXPORT_SENSITIVE_KEYS.has(k) || EXPORT_SENSITIVE_KEYS.has(k.toLowerCase())) continue;
+      out[k] = stripSensitiveDeep(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+function buildExportMarkdown(job) {
+  const title = cleanOut(job.title || '关系脉络分析');
+  const rawMd = typeof job.markdownReport === 'string' ? job.markdownReport.trim() : '';
+  let body = rawMd ? cleanOut(rawMd) : '';
+  if (!body) {
+    const lines = [`# ${title}`, ''];
+    if (job.directVerdict) {
+      lines.push(`> **直答**：${cleanOut(job.directVerdict)}`, '');
+    }
+    if (job.summary) {
+      lines.push('## 摘要', cleanOut(job.summary), '');
+    }
+    if (Array.isArray(job.facts) && job.facts.length) {
+      lines.push('## 已陈述的客观事实', ...job.facts.map(f => `- ${cleanOut(f)}`), '');
+    }
+    if (Array.isArray(job.unknowns) && job.unknowns.length) {
+      lines.push('## 待确认的未知项', ...job.unknowns.map(u => `- ${cleanOut(u)}`), '');
+    }
+    if (lines.length <= 2) {
+      lines.push(`当前状态：${cleanOut(job.status || 'queued')}（报告正文尚未生成）。`);
+    }
+    body = lines.join('\n');
+  }
+
+  const riskLevel = String(job.riskLevel || '').trim().toLowerCase();
+  const rawNotice = typeof job.safetyNotice === 'string' ? job.safetyNotice.trim() : '';
+  const needBanner = riskLevel === 'high' || riskLevel === 'attention' || Boolean(rawNotice);
+  if (needBanner) {
+    const notice = cleanOut(rawNotice || DEFAULT_EXPORT_SAFETY_NOTICE);
+    const label = riskLevel === 'high' ? '安全优先提醒' : '边界留意提醒';
+    if (!body.trimStart().startsWith('> **'+label+'**')) {
+      const quoted = notice.split(/\r?\n/).map(line => `> ${line}`).join('\n');
+      body = `> **${label}**\n>\n${quoted}\n\n---\n\n${body}`;
+    }
+  }
+  if(job.warnings?.length)body+='\n\n## 资料说明\n'+job.warnings.map(w=>'- '+cleanOut(w)).join('\n');
+  return body.trim()+'\n';
+}
+
+function buildExportJson(job) {
+  const base = job.aiHandoffJson && typeof job.aiHandoffJson === 'object' && !Array.isArray(job.aiHandoffJson)
+    ? stripSensitiveDeep(job.aiHandoffJson)
+    : {};
+  const payload = {
+    protocol: base.protocol || 'xuzhiyan-relation-report/v2',
+    quality:job.quality, warnings:job.warnings, revision:job.revision,
+    jobId: job.id,
+    title: cleanOut(job.title || base.title || '关系脉络分析'),
+    status: job.status || 'queued',
+    depth: job.depth || base.depth || 'deep',
+    analysisMode: job.analysisMode || base.analysisMode || 'relationship',
+    riskLevel: job.riskLevel || base.riskLevel || 'none',
+    safetyNotice: cleanOut(job.safetyNotice || base.safetyNotice || (job.riskLevel === 'high' ? DEFAULT_EXPORT_SAFETY_NOTICE : '')),
+    summary: cleanOut(job.summary || base.summary || ''),
+    directVerdict: cleanOut(job.directVerdict || base.directVerdict || ''),
+    facts: stripSensitiveDeep(Array.isArray(job.facts) ? job.facts : (base.facts || [])),
+    agreements: stripSensitiveDeep(Array.isArray(job.agreements) ? job.agreements : (base.agreements || [])),
+    unknowns: stripSensitiveDeep(Array.isArray(job.unknowns) ? job.unknowns : (base.unknowns || [])),
+    timeline: stripSensitiveDeep(Array.isArray(job.timeline) ? job.timeline : (base.timeline || [])),
+    quoteCards: stripSensitiveDeep(Array.isArray(job.quoteCards) ? job.quoteCards : (base.quoteCards || [])),
+    coreBreach: stripSensitiveDeep(job.coreBreach ?? base.coreBreach ?? null),
+    breaches: stripSensitiveDeep(Array.isArray(job.breaches) ? job.breaches : (base.breaches || [])),
+    ledger: stripSensitiveDeep(job.ledger ?? base.ledger ?? null),
+    cycle: stripSensitiveDeep(Array.isArray(job.cycle) ? job.cycle : (base.cycle || [])),
+    mirrors: stripSensitiveDeep(Array.isArray(job.mirrors) ? job.mirrors : (base.mirrors || [])),
+    paths: stripSensitiveDeep(job.paths ?? base.paths ?? null),
+    scripts: stripSensitiveDeep(Array.isArray(job.scripts) ? job.scripts : (base.scripts || [])),
+    anchors: stripSensitiveDeep(Array.isArray(job.anchors) ? job.anchors : (base.anchors || [])),
+    closing: cleanOut(job.closing || base.closing || ''),
+    criticNotes: stripSensitiveDeep(Array.isArray(job.criticNotes) ? job.criticNotes : (base.criticNotes || [])),
+    sharedRoots: stripSensitiveDeep(Array.isArray(job.sharedRoots) ? job.sharedRoots : (base.sharedRoots || [])),
+    timelineChain: stripSensitiveDeep(Array.isArray(job.timelineChain) ? job.timelineChain : (base.timelineChain || [])),
+    actionBoundaries: stripSensitiveDeep(Array.isArray(job.actionBoundaries) ? job.actionBoundaries : (base.actionBoundaries || [])),
+    createdAt: job.createdAt || null,
+    updatedAt: job.updatedAt || null
+  };
+  return payload;
+}
+
+const SAFE_JOB_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+async function authorizeReport(req, res, jobId) {
+  const ownerId = await resolveReportOwner(req);
+  if (!ownerId) {
+    sendJson(res, 401, { ok: false, error: '未授权访问该报告' });
+    return null;
+  }
+  const cleanId = String(jobId || '').trim();
+  if (!SAFE_JOB_ID_RE.test(cleanId)) {
+    sendJson(res, 400, { ok: false, error: '无效的报告编号' });
+    return null;
+  }
+  const job = loadJob(cleanId);
+  if (!job) {
+    sendJson(res, 404, { ok: false, error: '未找到该报告任务' });
+    return null;
+  }
+  try {
+    return requireReportOwner(job, ownerId);
+  } catch (err) {
+    sendJson(res, err?.httpStatus || 403, { ok: false, error: err?.message || '无权访问该报告任务' });
+    return null;
   }
 }
 
 const server = http.createServer(async (req, res) => {
-  setCors(res);
+  setCors(req, res);
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
     res.end();
     return;
   }
 
-  const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || `${HOST}:${PORT}`}`);
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(req.url || '/', 'http://localhost');
+  } catch {
+    return sendJson(res, 400, { ok: false, error: '无效的请求地址' });
+  }
   const pathname = parsedUrl.pathname;
 
   try {
@@ -650,25 +942,26 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && pathname === '/api/health') {
-      const [kb, advisorBackend] = await Promise.all([
-        getKnowledgeIndex(),
-        fetchAdvisorHealth(false)
+      const [kb, advisorBackend, official] = await Promise.all([
+        getKnowledgeIndex(), fetchAdvisorHealth(false), officialStatus()
       ]);
       return sendJson(res, 200, {
         ok: true,
-        service: 'xuzhiyan-deep-analysis',
+        service: 'xuzhiyan-deep-analysis', version:runningRelease.version,
         stats: kb.stats,
         advisorBackend,
         defaultProvider: 'official',
-        modelReady: true,
+        modelReady: official.ok, officialReady: official.ok,terminalModes:official.modes||[],
         customEnvReady: Boolean(resolveApiKey() && resolveLlmEndpoint()),
-        chatReady: true,
+        chatReady: official.ok,
         mcpReady: true,
-        update: readUpdateStatus(WEB_ROOT)
+        update: {...readUpdateStatus(WEB_ROOT),runningVersion:runningRelease.version}
       });
     }
 
     if (req.method === 'POST' && pathname === '/api/test-llm') {
+      const ownerId = await resolveReportOwner(req);
+      if (!ownerId) return sendJson(res, 401, { ok: false, error: '未授权访问' });
       const body = await readJsonBody(req);
       const result = await testLlmConfig(body.llmConfig);
       return sendJson(res, result.ok ? 200 : 400, result);
@@ -679,6 +972,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && pathname === '/api/trace') {
+      const ownerId = await resolveReportOwner(req);
+      if (!ownerId) return sendJson(res, 401, { ok: false, error: '未授权访问' });
       const body = await readJsonBody(req);
       const kb = await getKnowledgeIndex();
       let seedIds = Array.isArray(body.seedIds) ? body.seedIds.filter(Boolean) : [];
@@ -691,32 +986,123 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && pathname === '/api/reports') {
-      return sendJson(res, 200, { ok: true, items: listJobs(DEFAULT_LOCAL_OWNER) });
+      const ownerId = await resolveReportOwner(req);
+      if (!ownerId) return sendJson(res, 401, { ok: false, error: '未授权访问' });
+      return sendJson(res, 200, { ok: true, items: listJobs(ownerId) });
     }
 
     if (req.method === 'POST' && pathname === '/api/reports') {
+      const ownerId = await resolveReportOwner(req);
+      if (!ownerId) return sendJson(res, 401, { ok: false, error: '未授权访问' });
       const body = await readJsonBody(req);
       const job = createReportJob({
         context: body.context,
         focusQuestions: body.focusQuestions,
         depth: body.depth,
+        analysisMode: body.analysisMode,
         llmConfig: body.llmConfig,
-        ownerId: DEFAULT_LOCAL_OWNER
+        operationId:body.operationId||req.headers['idempotency-key'],ownerId
       });
       return sendJson(res, 202, {
         ok: true,
-        jobId: job.id,
+        jobId: job.id, revision:job.revision,
         status: job.status,
         depth: job.depth,
-        webUrl: `http://${HOST}:${PORT}/?view=deep&report=${job.id}`
+        analysisMode: job.analysisMode,
+        riskLevel: job.riskLevel || 'none',
+        webUrl: `http://${HOST}:${PORT}/?view=deep&report=${job.id}`,
+        visualUrl: `http://${HOST}:${PORT}/api/reports/${job.id}/visual`
       });
     }
 
+    const visualMatch = pathname.match(/^\/api\/reports\/([^/]+)\/visual$/);
+    if (req.method === 'GET' && visualMatch) {
+      let jobId;
+      try { jobId = decodeURIComponent(visualMatch[1]); } catch { return sendJson(res, 400, { ok: false, error: '无效的报告编号' }); }
+      const job = await authorizeReport(req, res, jobId);
+      if (!job) return;
+      const html = loadJobVisualHtml(job.id);
+      if (!html) return sendJson(res, 404, { ok: false, error: '可视化报告尚未生成' });
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        'X-Frame-Options': 'DENY',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer'
+      });
+      res.end(html);
+      return;
+    }
+
+    const exportMatch = pathname.match(/^\/api\/reports\/([^/]+)\/export$/);
+    if (req.method === 'GET' && exportMatch) {
+      let jobId;
+      try { jobId = decodeURIComponent(exportMatch[1]); } catch { return sendJson(res, 400, { ok: false, error: '无效的报告编号' }); }
+      const job = await authorizeReport(req, res, jobId);
+      if (!job) return;
+      const fmt = String(parsedUrl.searchParams.get('format') || 'md').trim().toLowerCase();
+      if (fmt !== 'md' && fmt !== 'json') {
+        return sendJson(res, 400, { ok: false, error: '不支持的导出格式，仅支持 md 或 json' });
+      }
+      const available=reportAvailability(job);
+      if (!available[fmt==='md'?'markdown':'json']) return sendJson(res,409,{ok:false,error:'报告尚未完成或缺少此格式'});
+      const safeId = job.id.replace(/[^A-Za-z0-9_-]/g, '');
+      setCors(req, res);
+      if (fmt === 'md') {
+        const md = buildExportMarkdown(job);
+        res.writeHead(200, {
+          'Content-Type': 'text/markdown; charset=utf-8',
+          'Content-Disposition': `attachment; filename="xuzhiyan-report-${safeId}.md"`,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff'
+        });
+        res.end(md);
+        return;
+      }
+      const exported = buildExportJson(job);
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': `attachment; filename="xuzhiyan-report-${safeId}.json"`,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff'
+      });
+      res.end(`${JSON.stringify(exported, null, 2)}\n`);
+      return;
+    }
+
+    const appendMatch = pathname.match(/^\/api\/reports\/([a-zA-Z0-9_-]+)\/append$/);
+    if (req.method === 'POST' && appendMatch) {
+      const jobId = appendMatch[1];
+      const job = await authorizeReport(req, res, jobId);
+      if (!job) return;
+      const body = await readJsonBody(req);
+      const updated = appendReportContext(
+        jobId,
+        job.ownerId || DEFAULT_LOCAL_OWNER,
+        body.extraContext,
+        body.focusQuestions,
+        body.llmConfig, {operationId:body.operationId||req.headers['idempotency-key'],expectedRevision:body.expectedRevision}
+      );
+      return sendJson(res, 202, { ok: true, jobId: updated.id, status: updated.status, revision:updated.revision });
+    }
+
+    const cancelMatch = pathname.match(/^\/api\/reports\/([a-zA-Z0-9_-]+)\/cancel$/);
+    if (req.method === 'POST' && cancelMatch) {
+      const jobId = cancelMatch[1];
+      const job = await authorizeReport(req, res, jobId);
+      if (!job) return;
+      const body=await readJsonBody(req);
+      const updated=cancelReportJob(jobId,job.ownerId,{operationId:body.operationId||req.headers['idempotency-key'],expectedRevision:body.expectedRevision});
+      return sendJson(res, 200, { ok: true, jobId: updated.id, status: updated.status, revision:updated.revision });
+    }
+
+    const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
     const streamMatch = pathname.match(/^\/api\/reports\/([a-zA-Z0-9_-]+)\/stream$/);
     if (req.method === 'GET' && streamMatch) {
       const jobId = streamMatch[1];
-      const job = loadJob(jobId);
-      if (!job) return sendJson(res, 404, { ok: false, error: '未找到该报告任务' });
+      const job = await authorizeReport(req, res, jobId);
+      if (!job) return;
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache',
@@ -729,66 +1115,216 @@ const server = http.createServer(async (req, res) => {
         status: job.status,
         progress: job.progress,
         stages: job.stages,
-        breaches: job.breaches,
+        breaches: job.breaches, revision:job.revision, quality:job.quality, warnings:job.warnings,
         logs: job.logs?.slice(-20) || [],
         error: job.error || null
       }));
-      if (job.status === 'completed' || job.status === 'failed') {
-        res.write(sseFrame(job.status === 'completed' ? 'done' : 'error', {
-          id: job.id,
-          status: job.status,
-          progress: job.progress,
+      if (TERMINAL_STATUSES.has(job.status)) {
+        res.write(sseFrame(job.status === 'completed' ? 'done' : job.status === 'failed' ? 'error' : job.status, {
+          ...reportSummary(job),
           error: job.error || null
         }));
         res.end();
         return;
       }
-      const unsub = subscribeJob(jobId, (event, data) => {
-        if (res.writableEnded) return;
-        res.write(sseFrame(event, data));
-        if (event === 'done' || event === 'error') {
-          unsub();
+      let cleaned = false;
+      let hb = null;
+      let unsub = () => {};
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        if (hb) {
+          clearInterval(hb);
+          hb = null;
+        }
+        try { unsub(); } catch {}
+        req.off('close', cleanup);
+        req.off('aborted', cleanup);
+        res.off('close', cleanup);
+        res.off('error', cleanup);
+      };
+      function abortProgress(err) {
+        cleanup();
+        auditFailure('report.stream',err);
+        if (res.destroyed || res.writableEnded) return;
+        try { res.end(sseFrame('error',{id:jobId,error:'无法继续获取进度，请刷新'})); }
+        catch { res.destroy(); }
+      }
+      let lastStamp = job.updatedAt;
+      hb = setInterval(() => {
+        if (res.destroyed || res.writableEnded) {
+          cleanup();
+          return;
+        }
+        try {
+          const latest=loadJob(jobId);
+          if (!latest || latest.ownerId!==job.ownerId) {
+            res.write(sseFrame('cancelled',{id:jobId,status:'deleted'}));cleanup();res.end();return;
+          }
+          if (TERMINAL_STATUSES.has(latest.status)) {
+            const event=latest.status==='completed'?'done':latest.status==='failed'?'error':latest.status;
+            res.write(sseFrame(event,reportSummary(latest)));cleanup();res.end();return;
+          }
+          if (lastStamp!==latest.updatedAt) {
+            lastStamp=latest.updatedAt;
+            res.write(sseFrame('snapshot',{...reportSummary(latest),stages:latest.stages}));
+          } else res.write(': ping\n\n');
+        } catch (err) { abortProgress(err); }
+      }, 5000);
+      hb.unref?.();
+      unsub = subscribeJob(jobId, (event, data) => {
+        if (res.destroyed || res.writableEnded) {
+          cleanup();
+          return;
+        }
+        try {
+          res.write(sseFrame(event, data));
+        } catch (err) {
+          abortProgress(err);
+          return;
+        }
+        if (event === 'done' || event === 'error' || event === 'cancelled' || event === 'interrupted') {
+          cleanup();
           res.end();
         }
       });
-      const hb = setInterval(() => {
-        if (!res.writableEnded) res.write(': ping\n\n');
-      }, 15000);
-      req.on('close', () => {
-        clearInterval(hb);
-        unsub();
-      });
+      req.once('close', cleanup);
+      req.once('aborted', cleanup);
+      res.once('close', cleanup);
+      res.once('error', cleanup);
       return;
     }
 
-    const jobMatch = pathname.match(/^\/api\/reports\/([a-zA-Z0-9_-]+)$/);
+    const jobMatch = pathname.match(/^\/api\/reports\/([^/]+)$/);
     if (req.method === 'GET' && jobMatch) {
-      const job = loadJob(jobMatch[1]);
-      if (!job) return sendJson(res, 404, { ok: false, error: '未找到该报告任务' });
-      return sendJson(res, 200, { ok: true, report: job });
+      let jobId;
+      try { jobId = decodeURIComponent(jobMatch[1]); } catch { return sendJson(res, 400, { ok: false, error: '无效的报告编号' }); }
+      const job = await authorizeReport(req, res, jobId);
+      if (!job) return;
+      return sendJson(res, 200, { ok: true, report: {...job,available:reportAvailability(job)} });
+    }
+    if (req.method === 'DELETE' && jobMatch) {
+      let jobId;
+      try { jobId = decodeURIComponent(jobMatch[1]); } catch { return sendJson(res, 400, { ok: false, error: '无效的报告编号' }); }
+      const owner=await resolveReportOwner(req);
+      if(!owner) return sendJson(res,401,{ok:false,error:'未授权访问'});
+      const rev=parsedUrl.searchParams.get('revision');
+      const out=deleteReportJob(jobId,owner,{expectedRevision:rev===null?undefined:Number(rev)});
+      return sendJson(res, 200, out);
     }
 
-    const rel = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^\/+/, '');
-    if (rel.includes('..') || /^(server|data|_build|blood-kernel)(\/|\\|$)/i.test(rel)) {
-      res.writeHead(403);
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405);
+      res.end('Method Not Allowed');
+      return;
+    }
+    let decoded;
+    try {
+      decoded = decodeURIComponent(pathname);
+    } catch {
+      res.writeHead(400, { 'X-Content-Type-Options': 'nosniff' });
+      res.end('Bad Request');
+      return;
+    }
+    if (decoded.includes('\0')) {
+      res.writeHead(400, { 'X-Content-Type-Options': 'nosniff' });
+      res.end('Bad Request');
+      return;
+    }
+    const full = path.resolve(WEB_ROOT, decoded === '/' ? 'index.html' : '.' + decoded);
+    const relNorm = path.relative(WEB_ROOT, full).replace(/\\/g, '/');
+    if (
+      !relNorm ||
+      relNorm.startsWith('..') ||
+      path.isAbsolute(relNorm) ||
+      relNorm.split('/').some(seg => seg.startsWith('.')) ||
+      /^(server|data|_build|blood-kernel)(\/|$)/i.test(relNorm)
+    ) {
+      res.writeHead(403, { 'X-Content-Type-Options': 'nosniff' });
       res.end('Forbidden');
       return;
     }
-    const full = path.join(WEB_ROOT, rel);
-    if (!full.startsWith(WEB_ROOT) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
-      res.writeHead(404);
+    if (assets.has(relNorm)) {
+      const content=assets.get(relNorm);
+      res.writeHead(200,{'Content-Type':MIME[path.extname(relNorm)] || 'application/octet-stream',
+        'Content-Length':content.length,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
+      return res.end(req.method==='HEAD'?undefined:content);
+    }
+    if (!fs.existsSync(full)) {
+      res.writeHead(404, { 'X-Content-Type-Options': 'nosniff' });
       res.end('Not found');
       return;
     }
-    const ext = path.extname(full).toLowerCase();
-    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-store' });
-    fs.createReadStream(full).pipe(res);
+    const lst = fs.lstatSync(full);
+    if (lst.isSymbolicLink() || lst.isDirectory() || !lst.isFile()) {
+      res.writeHead(403, { 'X-Content-Type-Options': 'nosniff' });
+      res.end('Forbidden');
+      return;
+    }
+    const realRoot = fs.realpathSync.native(WEB_ROOT);
+    const realFull = fs.realpathSync.native(full);
+    const realRel = path.relative(realRoot, realFull).replace(/\\/g, '/');
+    if (
+      !realRel ||
+      realRel.startsWith('..') ||
+      path.isAbsolute(realRel) ||
+      realRel.split('/').some(seg => seg.startsWith('.')) ||
+      /^(server|data|_build|blood-kernel)(\/|$)/i.test(realRel)
+    ) {
+      res.writeHead(403, { 'X-Content-Type-Options': 'nosniff' });
+      res.end('Forbidden');
+      return;
+    }
+    const ext = path.extname(realFull).toLowerCase();
+    res.writeHead(200, {
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff'
+    });
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    const rs = fs.createReadStream(realFull);
+    rs.on('error', () => {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'X-Content-Type-Options': 'nosniff' });
+        res.end('Internal Error');
+      } else if (!res.destroyed) {
+        res.destroy();
+      }
+    });
+    rs.pipe(res);
   } catch (err) {
-    return sendJson(res, 500, { ok: false, error: err?.message || String(err) });
+    if (res.headersSent || res.writableEnded || res.destroyed) {
+      try { if (!res.writableEnded) res.end(); } catch {}
+      return;
+    }
+    const rawCode = err?.httpStatus ?? err?.statusCode;
+    const code = Number.isInteger(rawCode) && rawCode >= 400 && rawCode < 600
+      ? rawCode
+      : 500;
+    if (code >= 500) {
+      console.error('[report_server]', req.method, pathname, err?.name || 'Error');
+      return sendJson(res,code,{ok:false,error:err?.code===-32010?err.message:'服务暂不可用，请稍后重试'});
+    }
+    return sendJson(res, code, { ok: false, error: err?.message || '请求无效' });
   }
 });
 
+server.on('error', err => {
+  console.error('[report_server] server error:', err?.code || err?.message || err);
+  stopAdvisorBridge();
+  process.exit(1);
+});
+
 server.listen(PORT, HOST, async () => {
+  warmUserEnvCache();
+  try {
+    recoverInterruptedJobs();
+  } catch (err) {
+    console.error('[report_server] recovery warning:', err?.message || err);
+  }
   startAdvisorBridge();
   const scheduled = scheduleBackgroundAutoUpdate({ silent: false });
   const upd = readUpdateStatus(WEB_ROOT);

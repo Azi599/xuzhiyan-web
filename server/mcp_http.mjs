@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   authenticateBearer,
+  isTokenActive,
   issueToken,
   listTokens,
   revokeToken,
@@ -9,6 +10,7 @@ import {
 import { handleMcpRpcMessage } from './mcp_core.mjs';
 
 const mcpSessions = new Map();
+const activeSseEntries = new Set();
 
 const LOOPBACK_ADDRESSES = new Set([
   '127.0.0.1',
@@ -20,6 +22,29 @@ const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const SESSION_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 const SSE_HEARTBEAT_MS = 15_000;
 const MAX_SESSIONS = 100_000;
+const MAX_SESSIONS_PER_USER = 100;
+const MAX_SSE_TOTAL = 2000;
+const MAX_SSE_PER_USER = 20;
+const MAX_BATCH_SIZE = 50;
+const LOCAL_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i;
+
+function closeSseMatching(predicate) {
+  for (const entry of [...activeSseEntries]) {
+    if (predicate(entry)) {
+      entry.close();
+    }
+  }
+}
+
+function countSseForUser(userId) {
+  let count = 0;
+  for (const entry of activeSseEntries) {
+    if (entry.userId === userId) {
+      count += 1;
+    }
+  }
+  return count;
+}
 
 const sessionSweepTimer = setInterval(() => {
   const cutoff = Date.now() - SESSION_TTL_MS;
@@ -33,33 +58,54 @@ const sessionSweepTimer = setInterval(() => {
 
 sessionSweepTimer.unref();
 
-function isAdminRequest(req) {
-  const remoteAddress = req.socket?.remoteAddress;
-
-  if (LOOPBACK_ADDRESSES.has(remoteAddress)) {
+function isSameOriginLoopback(req) {
+  const origin = typeof req.headers['origin'] === 'string' ? req.headers['origin'].trim() : '';
+  if (!origin) {
     return true;
+  }
+  const hostHeader = typeof req.headers['host'] === 'string' ? req.headers['host'].trim() : '';
+  if (!hostHeader) {
+    return false;
+  }
+  try {
+    const originUrl = new URL(origin);
+    if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') {
+      return false;
+    }
+    const hostname = originUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (hostname !== '127.0.0.1' && hostname !== 'localhost' && hostname !== '::1') {
+      return false;
+    }
+    return originUrl.host.toLowerCase() === hostHeader.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+function isAdminRequest(req) {
+  if (!isSameOriginLoopback(req)) {
+    return false;
   }
 
   const expected = process.env.XZY_MCP_ADMIN_SECRET;
-  const supplied = req.headers['x-admin-secret'];
+  if (typeof expected === 'string' && expected.length > 0) {
+    const supplied = req.headers['x-admin-secret'];
+    if (typeof supplied !== 'string' || supplied.length === 0) {
+      return false;
+    }
 
-  if (
-    typeof expected !== 'string' ||
-    expected.length === 0 ||
-    typeof supplied !== 'string' ||
-    supplied.length === 0
-  ) {
-    return false;
+    const expectedBuffer = Buffer.from(expected, 'utf8');
+    const suppliedBuffer = Buffer.from(supplied, 'utf8');
+
+    if (expectedBuffer.length !== suppliedBuffer.length) {
+      return false;
+    }
+
+    return crypto.timingSafeEqual(expectedBuffer, suppliedBuffer);
   }
 
-  const expectedBuffer = Buffer.from(expected, 'utf8');
-  const suppliedBuffer = Buffer.from(supplied, 'utf8');
-
-  if (expectedBuffer.length !== suppliedBuffer.length) {
-    return false;
-  }
-
-  return crypto.timingSafeEqual(expectedBuffer, suppliedBuffer);
+  const remoteAddress = req.socket?.remoteAddress;
+  return LOOPBACK_ADDRESSES.has(remoteAddress);
 }
 
 function getResourceUrl(req) {
@@ -121,7 +167,7 @@ function isAuthError(error) {
 }
 
 function getErrorStatus(error, fallback = 500) {
-  const status = error?.statusCode ?? error?.status;
+  const status = error?.statusCode ?? error?.httpStatus ?? error?.status;
 
   if (Number.isInteger(status) && status >= 400 && status <= 599) {
     return status;
@@ -209,18 +255,32 @@ function getSession(sessionId) {
 }
 
 function createSession(userId) {
-  if (mcpSessions.size >= MAX_SESSIONS) {
-    const cutoff = Date.now() - SESSION_TTL_MS;
+  const cutoff = Date.now() - SESSION_TTL_MS;
+  let userCount = 0;
+  let oldestUserSessionId = null;
+  let oldestUserLastSeen = Infinity;
 
-    for (const [id, entry] of mcpSessions) {
-      if (entry.lastSeen < cutoff) {
-        mcpSessions.delete(id);
+  for (const [id, entry] of mcpSessions) {
+    if (entry.lastSeen < cutoff) {
+      mcpSessions.delete(id);
+      continue;
+    }
+    if (entry.userId === userId) {
+      userCount += 1;
+      if (entry.lastSeen < oldestUserLastSeen) {
+        oldestUserLastSeen = entry.lastSeen;
+        oldestUserSessionId = id;
       }
     }
+  }
 
-    if (mcpSessions.size >= MAX_SESSIONS) {
-      return null;
-    }
+  if (userCount >= MAX_SESSIONS_PER_USER && oldestUserSessionId) {
+    mcpSessions.delete(oldestUserSessionId);
+    closeSseMatching((entry) => entry.sessionId === oldestUserSessionId);
+  }
+
+  if (mcpSessions.size >= MAX_SESSIONS) {
+    return null;
   }
 
   const sessionId = crypto.randomUUID();
@@ -332,6 +392,11 @@ async function handleMcpPost(req, res, auth, readJsonBody, sendJson) {
     return;
   }
 
+  if (items.length > MAX_BATCH_SIZE) {
+    sendJson(res, 400, rpcError(null, -32600, 'Batch too large'));
+    return;
+  }
+
   const hasInitialize = items.some(
     (item) =>
       item !== null &&
@@ -373,7 +438,12 @@ async function handleMcpPost(req, res, auth, readJsonBody, sendJson) {
   sendJson(res, 200, isBatch ? responses : responses[0]);
 }
 
-function handleMcpGet(req, res, sessionId, userId) {
+function handleMcpGet(req, res, sessionId, auth, sendJson) {
+  if (activeSseEntries.size >= MAX_SSE_TOTAL || countSseForUser(auth.userId) >= MAX_SSE_PER_USER) {
+    sendJson(res, 429, { error: 'too_many_sse_connections' });
+    return;
+  }
+
   res.statusCode = 200;
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-store, no-transform');
@@ -385,6 +455,7 @@ function handleMcpGet(req, res, sessionId, userId) {
 
   let timer = null;
   let closed = false;
+  let sseRecord = null;
 
   function cleanup() {
     if (closed) {
@@ -392,6 +463,10 @@ function handleMcpGet(req, res, sessionId, userId) {
     }
 
     closed = true;
+
+    if (sseRecord) {
+      activeSseEntries.delete(sseRecord);
+    }
 
     if (timer !== null) {
       clearInterval(timer);
@@ -405,18 +480,37 @@ function handleMcpGet(req, res, sessionId, userId) {
     res.off('error', cleanup);
   }
 
+  function closeStream() {
+    cleanup();
+    if (!res.destroyed && !res.writableEnded) {
+      try {
+        res.end();
+      } catch {
+        res.destroy();
+      }
+    }
+  }
+
   function heartbeat() {
     if (closed || res.destroyed || res.writableEnded) {
       cleanup();
       return;
     }
 
+    if (!isTokenActive(auth.tokenId, auth.source)) {
+      closeStream();
+      return;
+    }
+
     if (sessionId) {
       const entry = getSession(sessionId);
 
-      if (entry && entry.userId === userId) {
-        entry.lastSeen = Date.now();
+      if (!entry || entry.userId !== auth.userId) {
+        closeStream();
+        return;
       }
+
+      entry.lastSeen = Date.now();
     }
 
     if (res.writableNeedDrain) {
@@ -433,6 +527,14 @@ function handleMcpGet(req, res, sessionId, userId) {
       }
     }
   }
+
+  sseRecord = {
+    userId: auth.userId,
+    tokenId: auth.tokenId,
+    sessionId,
+    close: closeStream,
+  };
+  activeSseEntries.add(sseRecord);
 
   req.once('close', cleanup);
   req.once('aborted', cleanup);
@@ -485,6 +587,9 @@ async function handleAdminRoute(
       userId: body.userId,
       label: body.label,
       scopes: body.scopes,
+      expiresAt: body.expiresAt,
+      ttlSeconds: body.ttlSeconds,
+      ttlMs: body.ttlMs, operationId:body.operationId||req.headers['idempotency-key'],
     });
 
     sendJson(res, 201, result);
@@ -513,6 +618,8 @@ async function handleAdminRoute(
     sendJson(res, 404, { ok: false, error: '未找到令牌' });
     return;
   }
+
+  closeSseMatching((entry) => entry.tokenId === id);
 
   sendJson(res, 200, { ok: true });
 }
@@ -619,16 +726,17 @@ export async function handleMcpHttp(
 
     switch (method) {
       case 'POST':
-        await handleMcpPost(req, res, auth, readJsonBody, sendJson);
+        await handleMcpPost(req, res, {...auth,transportId:session ? sessionId : undefined}, readJsonBody, sendJson);
         break;
 
       case 'GET':
-        handleMcpGet(req, res, sessionId, auth.userId);
+        handleMcpGet(req, res, sessionId, auth, sendJson);
         break;
 
       case 'DELETE':
         if (sessionId && session) {
           mcpSessions.delete(sessionId);
+          closeSseMatching((entry) => entry.sessionId === sessionId);
         }
 
         sendEmpty(res, 204);

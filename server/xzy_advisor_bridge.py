@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""许知言真实后端本地桥接器（v3.2.3 只读嵌入式 Worker）
+"""许知言真实后端本地桥接器（v3.2.4 只读嵌入式 Worker）
 
 职责：
-1. 自动以只读方式挂载本机真实许知言 v3.2.3 公开资产：
+1. 自动以只读方式挂载本机真实许知言 v3.2.4 公开资产：
    - CARITAS 公开 SQLite 数据库（knowledge.db）与 49 项编号引导库
    - 只读知乎原文镜像（all.db）
    - 5,043 节点 / 6,002 篇文章 / 40,715 条 Blood 因果路径图谱引擎
@@ -22,12 +22,14 @@ import importlib
 import json
 import os
 import re
+import signal
 import sqlite3
 import sys
 import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,32 +40,48 @@ HOST = os.environ.get("XZY_ADVISOR_HOST", "127.0.0.1")
 PORT = int(os.environ.get("XZY_ADVISOR_PORT", "18791"))
 
 
+_SECRET_RE = re.compile(
+    r"(?i)((?:api[_-]?key|x-api-key|x-goog-api-key|token|authorization|bearer|cookie|password|xzy_llm_api_key)\s*[:=]\s*)(?:bearer\s+)?(\S+)"
+)
+
+
+def _redact_error(exc: BaseException, limit: int = 240) -> str:
+    msg = f"{type(exc).__name__}: {exc}"
+    msg = re.sub(r"(?i)(https?://)[^/@\s]+:[^/@\s]+@", r"\1***:***@", msg)
+    msg = _SECRET_RE.sub(r"\1***", msg)
+    msg = re.sub(r"\b(?:oc_sk_|sk-)[A-Za-z0-9_-]{8,}", "***", msg)
+    msg = re.sub(r"\bAIza[0-9A-Za-z_-]{16,}", "***", msg)
+    msg = clean_text(" ".join(str(msg).split()))
+    return msg[:limit]
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(newurl, code, "redirect_blocked", headers, fp)
+
+
+class _PayloadTooLargeError(Exception):
+    pass
+
+
 def _resolve_llm_endpoint() -> str:
-    direct = (
-        os.environ.get("XZY_LLM_ENDPOINT")
-        or os.environ.get("XZY_ASTRA_ENDPOINT")
-        or ""
-    ).strip()
+    direct = (os.environ.get("XZY_LLM_ENDPOINT") or "").strip()
     if direct:
         return direct
     base = (os.environ.get("OPENAI_BASE_URL") or "").strip().rstrip("/")
     if base:
         return base if base.endswith("/chat/completions") else f"{base}/chat/completions"
-    if (os.environ.get("OPENAI_API_KEY") or "").strip():
+    if (os.environ.get("XZY_LLM_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip():
         return "https://api.openai.com/v1/chat/completions"
     return ""
 
 
 LLM_ENDPOINT = _resolve_llm_endpoint()
-LLM_MODEL = (
-    os.environ.get("XZY_LLM_MODEL")
-    or os.environ.get("XZY_ASTRA_MODEL")
-    or "gpt-4o-mini"
-).strip()
+LLM_MODEL = (os.environ.get("XZY_LLM_MODEL") or "gpt-4o-mini").strip() or "gpt-4o-mini"
 PUBLIC_EDITION = "0749c2b94a54cede"
-BACKEND_VERSION = "3.2.3"
+BACKEND_VERSION = "3.2.4"
 
-# 完整 7 域 / 41 子类 / 叶子节点分类体系（与线上 v3.2.3 保持一致）
+# 完整 7 域 / 41 子类 / 叶子节点分类体系（与线上 v3.2.4 保持一致）
 SUWEN_TAXONOMY: Dict[str, Dict[str, Tuple[str, ...]]] = {
     "与自己": {
         "与身体": ("了解", "使用", "维护"),
@@ -260,7 +278,7 @@ def _discover_paths() -> Dict[str, Optional[Path]]:
 
 
 def _resolve_api_key() -> str:
-    for name in ("XZY_LLM_API_KEY", "OPENAI_API_KEY", "DSH_VICP_ASTRA_KEY"):
+    for name in ("XZY_LLM_API_KEY", "OPENAI_API_KEY"):
         val = os.environ.get(name, "").strip()
         if val:
             return val
@@ -308,7 +326,7 @@ class XzyAdvisorRuntime:
 
     def _init(self) -> None:
         if not self.paths["advisor_src"] or not self.paths["knowledge_db"]:
-            self.init_error = "未发现本机许知言 v3.2.3 公开资产目录或 knowledge.db"
+            self.init_error = "未发现本机许知言 v3.2.4 公开资产目录或 knowledge.db"
             return
         try:
             self._inject_sys_paths()
@@ -330,7 +348,7 @@ class XzyAdvisorRuntime:
             if self.paths["graph_src"] and self.paths["data_dir"]:
                 self._init_graph_engine()
         except Exception as exc:
-            self.init_error = f"{type(exc).__name__}: {exc}"
+            self.init_error = _redact_error(exc)
             traceback.print_exc(file=sys.stderr)
 
     def _init_graph_engine(self) -> None:
@@ -432,26 +450,51 @@ class XzyAdvisorRuntime:
                 )
         except Exception as exc:
             self.graph_state["bgeReady"] = False
-            self.graph_state["bgeError"] = f"{type(exc).__name__}: {exc}"
-            print(f"[xzy_advisor_bridge] BGE warm-up failed: {exc}", file=sys.stderr, flush=True)
+            self.graph_state["bgeError"] = _redact_error(exc)
+            print(f"[xzy_advisor_bridge] BGE warm-up failed: {_redact_error(exc)}", file=sys.stderr, flush=True)
         finally:
             self.graph_state["bgeWarming"] = False
+
+    def _close_thread_mirror(self) -> None:
+        conn = getattr(self._db_local, "conn", None)
+        if conn is not None:
+            self._db_local.conn = None
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
 
     def _get_ro_mirror(self) -> Optional[sqlite3.Connection]:
         db_path = self.paths["mirror_db"]
         if not db_path:
             return None
         conn = getattr(self._db_local, "conn", None)
-        if conn is None:
-            conn = sqlite3.connect(
-                db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.15
-            )
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA query_only = ON")
-            conn.execute("PRAGMA cache_size = -4000")
-            conn.execute("PRAGMA temp_store = MEMORY")
-            self._db_local.conn = conn
-        return conn
+        if conn is not None:
+            return conn
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        last_exc: Optional[BaseException] = None
+        for attempt in range(3):
+            conn = None
+            try:
+                conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only = ON")
+                conn.execute("PRAGMA busy_timeout = 5000")
+                conn.execute("PRAGMA cache_size = -4000")
+                conn.execute("PRAGMA temp_store = MEMORY")
+                self._db_local.conn = conn
+                return conn
+            except sqlite3.OperationalError as exc:
+                last_exc = exc
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                time.sleep(0.05 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
+        return None
 
     def _sanitize_text(self, text: str, max_len: int = 20000) -> str:
         cleaned = (text or "").replace("\x00", "").strip()
@@ -638,6 +681,9 @@ class XzyAdvisorRuntime:
         endpoint = _resolve_llm_endpoint()
         if not api_key or not endpoint:
             return ""
+        parsed = urllib.parse.urlparse(endpoint)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+            return ""
         payload = json.dumps(
             {
                 "model": LLM_MODEL,
@@ -657,9 +703,17 @@ class XzyAdvisorRuntime:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=7.5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return str(data["choices"][0]["message"].get("content") or "").strip()
+        opener = urllib.request.build_opener(_NoRedirectHandler)
+        try:
+            with opener.open(req, timeout=7.5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return str(data["choices"][0]["message"].get("content") or "").strip()
+        except urllib.error.HTTPError as exc:
+            try:
+                exc.close()
+            except Exception:
+                pass
+            return ""
 
     async def _numbered_select_stream(self, messages: List[Dict[str, str]], _chat: bool):
         text = await asyncio.to_thread(self._call_astra_select, messages)
@@ -668,19 +722,82 @@ class XzyAdvisorRuntime:
 
     def _run_graph_material(self, lookup: str) -> Tuple[List[str], List[str], Dict[str, Any]]:
         engine = self.graph_engine
+        warnings: List[str] = []
         if not engine:
-            raise RuntimeError("graph engine not ready")
-        with self._graph_lock:
-            if self.graph_state.get("bgeReady") and engine.vector is not None:
-                vec = engine.semantic(lookup)
-                mode = "bge-large"
+            return [], [], {
+                "vectorMode": "none",
+                "seeds": [],
+                "ancestors": [],
+                "layers": {},
+                "chainIds": [],
+                "paths": [],
+                "article": None,
+                "title": None,
+                "exact": False,
+                "domains": [],
+                "warnings": ["graph_engine_not_ready"],
+            }
+
+        try:
+            wait_s = float(os.environ.get("XZY_BGE_WAIT_SECONDS", "25"))
+        except (TypeError, ValueError):
+            wait_s = 25.0
+        deadline = time.monotonic() + max(0.0, wait_s)
+        while (
+            not (self.graph_state.get("bgeReady") and engine.vector is not None)
+            and self.graph_state.get("bgeWarming")
+            and time.monotonic() < deadline
+        ):
+            acquired = self._bge_lock.acquire(timeout=0.2)
+            if acquired:
+                self._bge_lock.release()
             else:
-                vec = {"docs": [], "scenes": [], "chains": []}
-                mode = "lexical"
-            plan, refs, trace = engine.material(lookup, vec)
-            trace = dict(trace)
+                time.sleep(0.02)
+
+        with self._graph_lock:
+            bge_ok = bool(self.graph_state.get("bgeReady")) and engine.vector is not None
+            mode = "lexical"
+            vec: Dict[str, Any] = {"docs": [], "scenes": [], "chains": []}
+            if bge_ok:
+                mode = "bge-large"
+                try:
+                    vec = engine.semantic(lookup)
+                except Exception as exc:
+                    warnings.append("semantic_failed:" + _redact_error(exc))
+                    vec = {"docs": [], "scenes": [], "chains": []}
+                    mode = "lexical"
+            else:
+                bge_error = self.graph_state.get("bgeError")
+                if bge_error:
+                    warnings.append("bge_unavailable:" + _redact_error(RuntimeError(str(bge_error))))
+                elif self.graph_state.get("bgeWarming"):
+                    warnings.append("bge_warmup_timeout")
+                else:
+                    warnings.append("bge_not_ready")
+            try:
+                plan, refs, trace = engine.material(lookup, vec)
+            except Exception as exc:
+                warnings.append("graph_material_failed:" + _redact_error(exc))
+                return [], [], {
+                    "vectorMode": mode,
+                    "seeds": [],
+                    "ancestors": [],
+                    "layers": {},
+                    "chainIds": [],
+                    "paths": [],
+                    "article": None,
+                    "title": None,
+                    "exact": False,
+                    "domains": [],
+                    "warnings": warnings,
+                }
+            trace = dict(trace or {})
+            prior_warnings = trace.get("warnings")
+            if isinstance(prior_warnings, list):
+                warnings = [str(x) for x in prior_warnings] + warnings
             trace["vectorMode"] = mode
-            return plan, refs, trace
+            trace["warnings"] = warnings
+            return list(plan or []), list(refs or []), trace
 
     def _compose_graph_messages(
         self,
@@ -774,7 +891,7 @@ class XzyAdvisorRuntime:
 
     def prepare(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if not self.ready:
-            raise RuntimeError(self.init_error or "许知言 v3.2.3 资产未就绪")
+            raise RuntimeError(self.init_error or "许知言 v3.2.4 资产未就绪")
 
         query = self._sanitize_text(str(payload.get("query") or ""))
         if not query:
@@ -788,7 +905,7 @@ class XzyAdvisorRuntime:
         ]
         session_summary = self._summary_tail(str(payload.get("session_summary") or ""), chat_mode)
 
-        # 对齐 v3.2.3 _prepare_ask
+        # 对齐 v3.2.4 _prepare_ask
         if self._bridge.topic_switch(query):
             history, session_summary = [], ""
         else:
@@ -911,42 +1028,99 @@ class XzyAdvisorRuntime:
         query = self._sanitize_text(str(payload.get("query") or ""))
         if not query:
             raise ValueError("query 不能为空")
-        top_k = max(1, min(12, int(payload.get("topK") or 6)))
+        try:
+            top_k = max(1, min(12, int(payload.get("topK") or 6)))
+        except (TypeError, ValueError):
+            top_k = 6
 
+        warnings: List[str] = []
         caritas_claims: List[Dict[str, Any]] = []
-        if self.ready:
-            try:
-                book = self._bridge.read(query, False, [], "", self._get_ro_mirror, preview=True)
-                for c in (book.get("claims") or [])[:top_k]:
-                    caritas_claims.append(
-                        {
-                            "id": c.get("id"),
-                            "title": clean_text(c.get("title") or c.get("label") or c.get("id")),
-                            "statement": clean_text(c.get("claim") or c.get("text") or c.get("statement") or ""),
-                        }
-                    )
-            except Exception:
-                pass
+        if not self.ready or self._bridge is None:
+            warnings.append("bridge_not_ready:" + _redact_error(RuntimeError(self.init_error or "bridge not ready")))
+        else:
+            last_exc: Optional[BaseException] = None
+            for attempt in range(2):
+                try:
+                    book = self._bridge.read(query, False, [], "", self._get_ro_mirror, preview=False)
+                    for c in (book.get("claims") or [])[:top_k]:
+                        caritas_claims.append(
+                            {
+                                "id": c.get("id"),
+                                "title": clean_text(c.get("title") or c.get("label") or c.get("id")),
+                                "statement": clean_text(c.get("claim") or c.get("text") or c.get("statement") or ""),
+                            }
+                        )
+                    if not caritas_claims:
+                        warnings.append("caritas_claims_empty")
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    bad = getattr(self._db_local, "conn", None)
+                    if bad is not None:
+                        try:
+                            bad.close()
+                        except Exception as close_exc:
+                            warnings.append("mirror_close_failed:" + _redact_error(close_exc))
+                        self._db_local.conn = None
+                    if attempt == 0:
+                        time.sleep(0.05)
+            if last_exc is not None:
+                warnings.append("caritas_read_failed:" + _redact_error(last_exc))
 
         if not self.graph_engine:
-            return {
-                "ok": True,
-                "ready": False,
-                "vectorMode": "none",
-                "plan": [],
-                "refs": [],
-                "seeds": [],
-                "ancestors": [],
-                "layers": {},
-                "chains": [],
-                "article": None,
-                "title": None,
-                "exact": False,
-                "domains": [],
-                "caritasClaims": caritas_claims,
-            }
+            warnings.append("graph_engine_not_ready")
+            return _sanitize_obj(
+                {
+                    "ok": True,
+                    "ready": False,
+                    "vectorMode": "none",
+                    "plan": [],
+                    "refs": [],
+                    "seeds": [],
+                    "ancestors": [],
+                    "layers": {},
+                    "chains": [],
+                    "pathCount": 0,
+                    "article": None,
+                    "title": None,
+                    "exact": False,
+                    "domains": [],
+                    "caritasClaims": caritas_claims,
+                    "warnings": warnings,
+                }
+            )
 
-        plan, refs, trace = self._run_graph_material(query)
+        try:
+            plan, refs, trace = self._run_graph_material(query)
+        except Exception as exc:
+            warnings.append("graph_material_failed:" + _redact_error(exc))
+            return _sanitize_obj(
+                {
+                    "ok": True,
+                    "ready": False,
+                    "vectorMode": "error",
+                    "plan": [],
+                    "refs": [],
+                    "seeds": [],
+                    "ancestors": [],
+                    "layers": {},
+                    "chains": [],
+                    "pathCount": 0,
+                    "article": None,
+                    "title": None,
+                    "exact": False,
+                    "domains": [],
+                    "caritasClaims": caritas_claims,
+                    "warnings": warnings,
+                }
+            )
+
+        trace = trace if isinstance(trace, dict) else {}
+        trace_warnings = trace.get("warnings") or []
+        if isinstance(trace_warnings, list):
+            warnings.extend(str(x) for x in trace_warnings)
+
         return _sanitize_obj(
             {
                 "ok": True,
@@ -964,6 +1138,7 @@ class XzyAdvisorRuntime:
                 "exact": bool(trace.get("exact")),
                 "domains": trace.get("domains") or [],
                 "caritasClaims": caritas_claims,
+                "warnings": warnings,
             }
         )
 
@@ -993,16 +1168,30 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
 
     def _read_json(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length") or "0")
-        if length <= 0 or length > 2 * 1024 * 1024:
+        raw_len = (self.headers.get("Content-Length") or "0").strip()
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise ValueError("无效的 Content-Length") from exc
+        if length < 0:
+            raise ValueError("无效的 Content-Length")
+        if length > 2 * 1024 * 1024:
+            raise _PayloadTooLargeError("请求体过大")
+        if length == 0:
             return {}
         raw = self.rfile.read(length)
-        return json.loads(raw.decode("utf-8"))
+        if len(raw) != length:
+            raise ValueError("请求体不完整")
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("请求体必须为 JSON 对象")
+        return data
 
     def do_GET(self) -> None:
         if self.path.split("?", 1)[0] == "/health":
@@ -1018,16 +1207,31 @@ class Handler(BaseHTTPRequestHandler):
             if route == "/search-graph":
                 return self._send_json(200, RUNTIME.search_graph(body))
             return self._send_json(404, {"ok": False, "error": "not_found"})
+        except _PayloadTooLargeError:
+            return self._send_json(413, {"ok": False, "error": "payload_too_large"})
         except ValueError as exc:
-            return self._send_json(400, {"ok": False, "error": clean_text(str(exc))})
+            return self._send_json(400, {"ok": False, "error": _redact_error(exc)})
         except Exception as exc:
+            print(f"[xzy_advisor_bridge] POST {route} failed: {_redact_error(exc)}", file=sys.stderr, flush=True)
             traceback.print_exc(file=sys.stderr)
-            return self._send_json(500, {"ok": False, "error": clean_text(f"{type(exc).__name__}: {exc}")})
+            return self._send_json(500, {"ok": False, "error": "internal_server_error"})
+        finally:
+            RUNTIME._close_thread_mirror()
 
 
 def main() -> None:
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    if hasattr(signal, "SIGTERM"):
+        try:
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+        except Exception:
+            pass
+
     print(
         f"XZY_ADVISOR_BRIDGE_READY http://{HOST}:{PORT}/ | ready={RUNTIME.ready} "
         f"nodes={RUNTIME.graph_state.get('nodes')} paths={RUNTIME.graph_state.get('paths')} "

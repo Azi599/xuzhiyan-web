@@ -3,6 +3,7 @@
 // 若配置 XZY_MCP_REMOTE_URL 与 XZY_MCP_TOKEN，则作为远程 Streamable HTTP /mcp 的透明 stdio 桥接。
 // 自动更新仅由主服务启动与 CLI 命令执行，MCP 进程不触发更新。
 import readline from 'node:readline';
+import {recoverInterruptedJobs} from './analyzer.mjs';
 import { handleMcpRpcMessage } from './mcp_core.mjs';
 import { ALL_SCOPES, DEFAULT_LOCAL_OWNER } from './auth_store.mjs';
 
@@ -48,6 +49,7 @@ async function forwardRemote(msg) {
   return txt ? JSON.parse(txt) : null;
 }
 
+if(!REMOTE_URL) recoverInterruptedJobs();
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on('line', async line => {
   const trimmed = line.trim();

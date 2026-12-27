@@ -5,12 +5,11 @@
 *.pem
 
 # 本地运行报告与私有数据
-data/reports/
-data/*.json
-data/*.mp4
-data/*.lock
-data/*.out
-data/*.err
+/data/
+*.tmp
+*.bak.*
+*.old.*
+*.new.*
 
 # 临时构建脚本与缓存
 _build/

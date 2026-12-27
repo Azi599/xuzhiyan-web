@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "xuzhiyan": {
+      "command": "node",
+      "args": [
+        "<PATH_TO_XUZHIYAN_WEB>/server/mcp_server.mjs"
+      ],
+      "env": {
+        "XZY_MCP_REMOTE_URL": "https://your-host.example.com/mcp",
+        "XZY_MCP_TOKEN": "<YOUR_MCP_TOKEN>"
+      }
+    }
+  }
+}

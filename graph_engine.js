@@ -160,21 +160,22 @@
     };
     const cyl = (r, a) => [Math.cos(a) * r, -0.82, Math.sin(a) * r];
 
-    // 3 道素问正圆刻度环
-    for (const [r, c, a] of [[0.30, C_AMBER, 0.44], [0.64, C_CYAN, 0.34], [0.98, C_TEAL, 0.50]]) {
+    // 3 道素问正圆刻度环（柔亮通透，俯视外圈星点与轨道清晰可辨）
+    for (const [r, c, a] of [[0.30, C_AMBER, 0.56], [0.64, C_CYAN, 0.50], [0.98, C_TEAL, 0.72]]) {
       const segs = 112;
       for (let i = 0; i < segs; i++) {
         const t0 = (i / segs) * TAU, t1 = ((i + 1) / segs) * TAU;
         pushSeg(cyl(r, t0), cyl(r, t1), c, a);
       }
     }
-    // 7 大主枝与精致对称分杈
+    // 7 大主枝、对称分杈与外环端点引导短刻度
     for (const d of domains) {
       const ang = Number(d.angle) || 0;
-      pushSeg(cyl(0.06, ang), cyl(0.98, ang), C_MINT, 0.58);
+      pushSeg(cyl(0.06, ang), cyl(0.98, ang), C_MINT, 0.74);
+      pushSeg(cyl(0.98, ang), cyl(1.035, ang), C_MINT, 0.86);
       for (const side of [-1, 1]) {
-        pushSeg(cyl(0.42, ang), cyl(0.76, ang + side * 0.16), C_CYAN, 0.38);
-        pushSeg(cyl(0.68, ang), cyl(0.94, ang + side * 0.22), C_TEAL, 0.32);
+        pushSeg(cyl(0.42, ang), cyl(0.76, ang + side * 0.16), C_CYAN, 0.48);
+        pushSeg(cyl(0.68, ang), cyl(0.94, ang + side * 0.22), C_TEAL, 0.42);
       }
     }
     return new Float32Array(verts);
@@ -469,8 +470,11 @@
     const BLOOM_DUR = 1.45;
     let projDirty = true;
     let screenBuf = new Float32Array(N * 4);
+    let nodeUploadBuf = new Float32Array(N * 10);
     let hoveredIdx = -1;
     let wasm = null, wasmReady = false;
+    let disposed = false;
+    let contextLost = false;
 
     // 同步 2D 光效叠加层（收腰香槟金光晕与横贯细芒 + 高亮因果弧线 + 俯视七枝素问标签）
     let overlayCanvas = null;
@@ -567,7 +571,7 @@
           float sy = uCenter.y - rp.y * uScale * ps;
           gl_Position = vec4((sx / uView.x) * 2.0 - 1.0, 1.0 - (sy / uView.y) * 2.0, clamp(-rp.z * 0.4, -0.99, 0.99), 1.0);
 
-          float depthTone = clamp(0.64 + 0.36 * rp.z, 0.34, 1.06);
+          float depthTone = mix(clamp(0.64 + 0.36 * rp.z, 0.34, 1.06), 0.96, uTop);
           float rad = length(aPos.xz);
           float wave = 0.0;
           if (uBloom >= 0.0) {
@@ -652,19 +656,47 @@
     }
 
     function uploadNodes() {
-      if (!gl || !nodeVbo) return;
-      const buf = new Float32Array(N * 10);
+      if (disposed || contextLost || !gl || !nodeVbo) return;
       for (let i = 0; i < N; i++) {
         const b = i * 10;
-        buf[b] = xyz[i * 3]; buf[b + 1] = xyz[i * 3 + 1]; buf[b + 2] = xyz[i * 3 + 2];
-        buf[b + 3] = colors[i * 3]; buf[b + 4] = colors[i * 3 + 1]; buf[b + 5] = colors[i * 3 + 2];
-        buf[b + 6] = baseSize[i];
-        buf[b + 7] = state.highlightMask[i];
-        buf[b + 8] = isMajor[i];
-        buf[b + 9] = layerArr[i];
+        nodeUploadBuf[b] = xyz[i * 3]; nodeUploadBuf[b + 1] = xyz[i * 3 + 1]; nodeUploadBuf[b + 2] = xyz[i * 3 + 2];
+        nodeUploadBuf[b + 3] = colors[i * 3]; nodeUploadBuf[b + 4] = colors[i * 3 + 1]; nodeUploadBuf[b + 5] = colors[i * 3 + 2];
+        nodeUploadBuf[b + 6] = baseSize[i];
+        nodeUploadBuf[b + 7] = state.highlightMask[i];
+        nodeUploadBuf[b + 8] = isMajor[i];
+        nodeUploadBuf[b + 9] = layerArr[i];
       }
       gl.bindBuffer(gl.ARRAY_BUFFER, nodeVbo);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, buf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, nodeUploadBuf);
+    }
+
+    const onContextLost = e => {
+      e.preventDefault();
+      contextLost = true;
+    };
+    const onContextRestored = () => {
+      if (disposed) return;
+      contextLost = false;
+      let ok = false;
+      try {
+        ok = initGL() && Boolean(gl) && !gl.isContextLost?.();
+      } catch {
+        ok = false;
+      }
+      if (ok) {
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        projDirty = true;
+        if (typeof options.onContextRestored === 'function') options.onContextRestored();
+      } else {
+        gl = null;
+        try { ctx2d = canvas?.getContext?.('2d') || null; } catch { ctx2d = null; }
+        renderer = 'canvas2d';
+        projDirty = true;
+      }
+    };
+    if (canvas && typeof canvas.addEventListener === 'function') {
+      canvas.addEventListener('webglcontextlost', onContextLost);
+      canvas.addEventListener('webglcontextrestored', onContextRestored);
     }
 
     if (!initGL()) {
@@ -673,18 +705,26 @@
     }
 
     function updateMetrics() {
+      const topFactor = smoothstep(0.66, 0.94, Math.abs(mat9[7]));
       const compact = width < 640 || height < 460;
-      safeTop = compact ? 66 : 74;
-      safeBottom = compact ? 156 : (options.getBottomInset ? options.getBottomInset() : 168);
+      const isMobileSplit = width <= 720 && height < 520;
+      safeTop = isMobileSplit ? 54 : (compact ? 64 : 74);
+      safeBottom = options.getBottomInset
+        ? options.getBottomInset()
+        : (isMobileSplit ? 64 : (compact ? 164 : 196));
       const availH = Math.max(120, height - safeTop - safeBottom);
       const availW = Math.max(140, width - (compact ? 24 : 52));
-      // 刚体等比例尺度：立体与俯视比例完全真实协调
-      viewR = Math.min(availW * 0.42, availH * 0.46);
+      // 刚体等比例尺度：桌面 3D 留足底盘呼吸带，俯视树图饱满舒展，手机分屏最大化并居中
+      const hRatio = isMobileSplit ? 0.455 : lerp(0.415, 0.445, topFactor);
+      const wRatio = isMobileSplit ? 0.44 : 0.42;
+      viewR = Math.min(availW * wRatio, availH * hRatio);
+      const yLift = isMobileSplit ? 0 : (1 - topFactor) * -10;
       viewCx = width * 0.5 + panX;
-      viewCy = safeTop + availH * 0.5 + panY;
+      viewCy = safeTop + availH * 0.5 + yLift + panY;
     }
 
     function resize(w, h, nextDpr = 1) {
+      if (disposed) return;
       w = Math.max(1, Math.round(w || width));
       h = Math.max(1, Math.round(h || height));
       const cap = renderer === 'webgl2' ? (options.pixelRatioCap || 2) : 1.5;
@@ -694,7 +734,7 @@
       dpr = ratio;
       canvas.width = Math.max(1, Math.round(w * dpr));
       canvas.height = Math.max(1, Math.round(h * dpr));
-      if (gl) gl.viewport(0, 0, canvas.width, canvas.height);
+      if (gl && !contextLost) gl.viewport(0, 0, canvas.width, canvas.height);
       if (ctx2d) ctx2d.setTransform(canvas.width / w, 0, 0, canvas.height / h, 0, 0);
       if (overlayCanvas && octx) {
         overlayCanvas.width = Math.max(1, Math.round(w * dpr));
@@ -788,8 +828,10 @@
         const lx = (clientX - rect.left) * (width / Math.max(1, rect.width));
         const ly = (clientY - rect.top) * (height / Math.max(1, rect.height));
         const r = nextZ / Math.max(0.001, oldZ);
-        targetPanX = lx - (lx - targetPanX - width * 0.5) * r - width * 0.5;
-        targetPanY = ly - (ly - targetPanY - viewCy + targetPanY) * r - (viewCy - targetPanY);
+        const baseCx = width * 0.5;
+        const baseCy = viewCy - panY;
+        targetPanX = (lx - baseCx) - (lx - baseCx - targetPanX) * r;
+        targetPanY = (ly - baseCy) - (ly - baseCy - targetPanY) * r;
         const lim = Math.max(180, viewR * nextZ * 0.9);
         targetPanX = clamp(targetPanX, -lim, lim);
         targetPanY = clamp(targetPanY, -lim, lim);
@@ -928,6 +970,7 @@
       if (next.dimAmbient !== undefined) state.dimAmbient = clamp(Number(next.dimAmbient), 0.20, 1.0);
       if (next.coreEnergy !== undefined) state.coreEnergy = clamp(Number(next.coreEnergy), 0.5, 1.8);
       if (next.lowDetail !== undefined) state.lowDetail = Boolean(next.lowDetail);
+      if (next.activeDomain !== undefined) state.activeDomain = next.activeDomain;
       if (next.highlightNodeIds !== undefined || next.highlightEdges !== undefined) {
         state.highlightMask.fill(0);
         state.highlightSet.clear();
@@ -1108,51 +1151,107 @@
         octx.restore();
       }
 
-      // 4. 高亮关键节点极简文字（最多 6 个，防重叠，克制无框）
+      // 4. 高亮关键节点极简文字（最多 6 个，外偏避线 + 极淡暗色毛玻璃底，零穿线）
       if (state.highlightSet.size > 0) {
         const boxes = [];
         let shown = 0;
+        const drawPill = (ctx, x, y, w, h, r) => {
+          ctx.beginPath();
+          ctx.moveTo(x + r, y);
+          ctx.arcTo(x + w, y, x + w, y + h, r);
+          ctx.arcTo(x + w, y + h, x, y + h, r);
+          ctx.arcTo(x, y + h, x, y, r);
+          ctx.arcTo(x, y, x + w, y, r);
+          ctx.closePath();
+        };
         octx.save();
         octx.font = '500 11px -apple-system, "PingFang SC", sans-serif';
         octx.textAlign = 'center';
         octx.textBaseline = 'middle';
         for (const idx of state.highlightSet) {
-          if (idx === coreIdx || shown >= 6) continue;
-          const x = screenBuf[idx * 4], y = screenBuf[idx * 4 + 1] - 13;
+          if (idx === coreIdx || shown >= 6 || !nodes[idx]) continue;
+          const sx = screenBuf[idx * 4], sy = screenBuf[idx * 4 + 1];
+          const dx = sx - cp.x, dy = sy - cp.y;
+          const dlen = Math.hypot(dx, dy) || 1;
+          const outX = sx + (dx / dlen) * 14;
+          const outY = sy + (dy / dlen) * 10 - (dy > -12 ? 12 : 16);
           const title = String(nodes[idx][8] || nodes[idx][6] || '');
-          if (!title || title === '研读节点' || x < 28 || x > width - 28 || y < safeTop || y > height - 48) continue;
+          if (!title || title === '研读节点' || sx < 24 || sx > width - 24 || sy < safeTop || sy > height - 44) continue;
           const shortTitle = title.length > 9 ? title.slice(0, 8) + '…' : title;
-          const tw = octx.measureText(shortTitle).width + 10;
-          const bx = x - tw * 0.5, by = y - 8, bh = 16;
-          if (boxes.some(b => bx < b.x + b.w + 6 && bx + tw + 6 > b.x && by < b.y + b.h + 4 && by + bh + 4 > b.y)) continue;
+          const tw = octx.measureText(shortTitle).width + 14;
+          const bh = 20;
+          const lx = clamp(outX, tw * 0.5 + 10, width - tw * 0.5 - 10);
+          const ly = clamp(outY, safeTop + bh * 0.5 + 4, height - Math.max(58, safeBottom - 6));
+          const bx = lx - tw * 0.5, by = ly - bh * 0.5;
+          if (boxes.some(b => bx < b.x + b.w + 8 && bx + tw + 8 > b.x && by < b.y + b.h + 6 && by + bh + 6 > b.y)) continue;
           boxes.push({ x: bx, y: by, w: tw, h: bh });
-          octx.shadowColor = 'rgba(4, 8, 16, 0.92)';
-          octx.shadowBlur = 6;
-          octx.fillStyle = 'rgba(255, 240, 200, 0.92)';
-          octx.fillText(shortTitle, x, y);
+          drawPill(octx, bx, by, tw, bh, 7);
+          octx.fillStyle = 'rgba(6, 11, 20, 0.78)';
+          octx.fill();
+          octx.strokeStyle = 'rgba(255, 224, 152, 0.22)';
+          octx.lineWidth = 0.8;
+          octx.stroke();
+          octx.fillStyle = 'rgba(255, 243, 210, 0.96)';
+          octx.fillText(shortTitle, lx, ly + 0.5);
           shown++;
         }
         octx.restore();
       }
 
-      // 5. 俯视彩蛋：七大素问领域极简发光文字（仅在俯视时柔和浮现，3D 斜视零遮挡，确保 7 个全部入镜）
+      // 5. 俯视彩蛋：七大素问领域极简发光文字（贴齐外环引导线端点外侧，动态对齐防碰环）
       if (topFactor > 0.04) {
-        const fontSz = width < 640 ? 11 : 12.5;
+        const isSmall = width < 640;
+        const fontSz = isSmall ? 11 : 12.5;
         octx.save();
         octx.globalAlpha = topFactor;
         octx.font = `500 ${fontSz}px -apple-system, "PingFang SC", sans-serif`;
-        octx.textAlign = 'center';
-        octx.textBaseline = 'middle';
         octx.shadowColor = 'rgba(4, 9, 18, 0.95)';
-        octx.shadowBlur = 8;
-        const labelR = 1.07;
+        octx.shadowBlur = 7;
+        const anchorR = 0.98;
+        const labelR = isSmall ? 1.07 : 1.065;
         for (const d of domainsMeta) {
           const ang = Number(d.angle) || 0;
-          const p = projectPoint(labelR * Math.cos(ang), -0.82, labelR * Math.sin(ang));
-          const lx = clamp(p.x, 38, width - 38);
-          const ly = clamp(p.y, safeTop + 10, height - Math.max(76, safeBottom - 16));
-          octx.fillStyle = 'rgba(196, 248, 242, 0.92)';
-          octx.fillText(String(d.title || ''), lx, ly);
+          const dirX = Math.cos(ang), dirZ = Math.sin(ang);
+          const ap = projectPoint(anchorR * dirX, -0.82, anchorR * dirZ);
+          const p = projectPoint(labelR * dirX, -0.82, labelR * dirZ);
+          // 计算相对于画面中心的径向方向，确保不同旋转角下依然贴齐外侧
+          const vx = p.x - ap.x, vy = p.y - ap.y;
+          const vlen = Math.hypot(vx, vy) || 1;
+          const ux = vx / vlen, uy = vy / vlen;
+          const align = ux > 0.34 ? 'left' : (ux < -0.34 ? 'right' : 'center');
+          const baseline = uy > 0.55 ? 'top' : (uy < -0.55 ? 'bottom' : 'middle');
+          const padX = align === 'center' ? 32 : 12;
+          const lx = clamp(p.x + ux * 2, padX, width - padX);
+          const ly = clamp(p.y + uy * 2, safeTop + 6, height - Math.max(58, safeBottom - 8));
+          // 外环节点微光锚点
+          octx.beginPath();
+          octx.arc(ap.x, ap.y, isSmall ? 2.1 : 2.6, 0, TAU);
+          octx.fillStyle = 'rgba(130, 245, 228, 0.92)';
+          octx.fill();
+          octx.textAlign = align;
+          octx.textBaseline = baseline;
+          const labelText = String(d.title || '');
+          const ltw = octx.measureText(labelText).width;
+          const padH = isSmall ? 5 : 6;
+          const bh = isSmall ? 17 : 19;
+          const bx = align === 'left' ? lx - padH : (align === 'right' ? lx - ltw - padH : lx - ltw * 0.5 - padH);
+          const by = baseline === 'top' ? ly - 2 : (baseline === 'bottom' ? ly - bh + 2 : ly - bh * 0.5);
+          const bw = ltw + padH * 2;
+          const rad = 6;
+          octx.beginPath();
+          octx.moveTo(bx + rad, by);
+          octx.arcTo(bx + bw, by, bx + bw, by + bh, rad);
+          octx.arcTo(bx + bw, by + bh, bx, by + bh, rad);
+          octx.arcTo(bx, by + bh, bx, by, rad);
+          octx.arcTo(bx, by, bx + bw, by, rad);
+          octx.closePath();
+          octx.fillStyle = 'rgba(5, 10, 18, 0.72)';
+          octx.fill();
+          octx.strokeStyle = 'rgba(130, 245, 228, 0.14)';
+          octx.lineWidth = 0.7;
+          octx.stroke();
+          octx.fillStyle = 'rgba(208, 250, 245, 0.96)';
+          octx.fillText(labelText, lx, ly);
         }
         octx.restore();
       }
@@ -1181,12 +1280,12 @@
       gl.uniform2f(locLine.uCenter, viewCx, viewCy);
       gl.uniform2f(locLine.uView, width, height);
       gl.uniform1f(locLine.uScale, scale);
-      gl.enableVertexAttribArray(locLine.aPos);
-      gl.enableVertexAttribArray(locLine.aColor);
-      gl.disableVertexAttribArray(locNode.aSize);
-      gl.disableVertexAttribArray(locNode.aHi);
-      gl.disableVertexAttribArray(locNode.aMajor);
-      gl.disableVertexAttribArray(locNode.aLayer);
+      if (locLine.aPos >= 0) gl.enableVertexAttribArray(locLine.aPos);
+      if (locLine.aColor >= 0) gl.enableVertexAttribArray(locLine.aColor);
+      if (locNode.aSize >= 0) gl.disableVertexAttribArray(locNode.aSize);
+      if (locNode.aHi >= 0) gl.disableVertexAttribArray(locNode.aHi);
+      if (locNode.aMajor >= 0) gl.disableVertexAttribArray(locNode.aMajor);
+      if (locNode.aLayer >= 0) gl.disableVertexAttribArray(locNode.aLayer);
 
       gl.bindBuffer(gl.ARRAY_BUFFER, ribVbo);
       gl.vertexAttribPointer(locLine.aPos, 3, gl.FLOAT, false, 28, 0);
@@ -1204,7 +1303,7 @@
         gl.bindBuffer(gl.ARRAY_BUFFER, treeVbo);
         gl.vertexAttribPointer(locLine.aPos, 3, gl.FLOAT, false, 28, 0);
         gl.vertexAttribPointer(locLine.aColor, 4, gl.FLOAT, false, 28, 12);
-        gl.uniform1f(locLine.uAlphaScale, topFactor * 1.15);
+        gl.uniform1f(locLine.uAlphaScale, topFactor * 1.45);
         gl.drawArrays(gl.LINES, 0, treeLines.length / 7);
       }
 
@@ -1267,8 +1366,11 @@
     }
 
     function renderFrame(timeSec = 0) {
-      if (gl) renderWebGL2();
-      else renderCanvas2D();
+      if (disposed) {
+        return { renderer, wasmReady, preset: activePreset, nodeCount: 0, drawnNodes: 0, edgeCount: 0, drawnEdges: 0, coreScreen: { x: viewCx, y: viewCy } };
+      }
+      if (gl && !contextLost) renderWebGL2();
+      else if (ctx2d) renderCanvas2D();
       if (projDirty) projectAll();
       drawOverlay(timeSec);
       return {
@@ -1307,6 +1409,7 @@
       Promise.resolve()
         .then(() => window.loadXzyBloodKernel())
         .then(k => {
+          if (disposed) return;
           if (k && k.ready) {
             wasm = k;
             wasmReady = true;
@@ -1343,13 +1446,32 @@
         activeEdgeCount: activeEdgePairs.length
       }),
       dispose() {
-        if (gl) {
+        if (disposed) return;
+        disposed = true;
+        if (canvas && typeof canvas.removeEventListener === 'function') {
+          canvas.removeEventListener('webglcontextlost', onContextLost);
+          canvas.removeEventListener('webglcontextrestored', onContextRestored);
+        }
+        if (gl && !contextLost) {
           [nodeVbo, edgeVbo, ribVbo, ringVbo, treeVbo].forEach(b => { if (b) gl.deleteBuffer(b); });
           if (nodeProg) gl.deleteProgram(nodeProg);
           if (lineProg) gl.deleteProgram(lineProg);
         }
+        gl = null;
+        ctx2d = null;
+        octx = null;
         overlayCanvas?.remove?.();
-        wasm = null; wasmReady = false;
+        overlayCanvas = null;
+        wasm = null;
+        wasmReady = false;
+        state.highlightSet.clear();
+        state.highlightNodeIds = [];
+        activeEdgePairs.length = 0;
+        idToIdx.clear();
+        layersBucket.forEach(a => { a.length = 0; });
+        bgStars.length = 0;
+        screenBuf = new Float32Array(0);
+        nodeUploadBuf = new Float32Array(0);
       }
     };
   };

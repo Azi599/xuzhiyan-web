@@ -1,9 +1,11 @@
+import { atomicFile, processAlive, withStoreLock } from './store_io.mjs';
 // 许知言运行自动更新器（零第三方依赖、零阻塞后台静默更新）
 // 设计参考自：1 小时检查缓存 + 排他文件锁防并发 + 完整性与魔数校验 + 原子防锁替换 + 保护本地 data/.env。
 // 开关：设环境变量 XZY_NO_AUTO_UPDATE=1 可关闭自动更新。
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -16,17 +18,37 @@ export const DEFAULT_UPDATE_BRANCH = 'main';
 export const UPDATE_CHECK_TTL_MS = 60 * 60 * 1000; // 1 小时检查缓存
 export const AUTO_UPDATE_LOCK_TTL_MS = 5 * 60 * 1000; // 5 分钟锁超时回收
 const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES = 5000;
+const MAX_LONG_NAME_BYTES = 4096;
 const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
+const UPDATE_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const UPDATE_BRANCH_RE = /^[A-Za-z0-9._/-]{1,128}$/;
+const WIN_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
-const REQUIRED_FILES = [
-  'index.html',
-  'app.js',
-  'graph_engine.js',
-  'graph_data.js',
-  'graph_kernel.wasm',
-  'server/report_server.mjs',
-  'server/auto_update.mjs'
-];
+function assertValidRepoBranch(repo, branch) {
+  if (!UPDATE_REPO_RE.test(repo) || repo.includes('..')) {
+    throw new Error('更新仓库名称格式无效');
+  }
+  if (
+    !UPDATE_BRANCH_RE.test(branch) ||
+    branch.startsWith('-') ||
+    branch.startsWith('/') ||
+    branch.endsWith('/') ||
+    branch.includes('..') ||
+    branch.includes('//')
+  ) {
+    throw new Error('更新分支名称格式无效');
+  }
+}
+
+export const REQUIRED_FILES = Object.freeze([
+  'index.html','styles.css','app.js','graph_engine.js','graph_data.js','graph_kernel.wasm',
+  'graph_kernel_loader.js','version.json','server/report_server.mjs','server/auto_update.mjs',
+  'server/analyzer.mjs','server/auth_store.mjs','server/store_io.mjs','server/kb_index.mjs',
+  'server/graph_catalog.json','server/cognition_engine.mjs','server/visual_report_renderer.mjs',
+  'server/llm_client.mjs','server/mcp_http.mjs','server/mcp_core.mjs','server/mcp_server.mjs',
+  'server/xzy_advisor_bridge.py','server/eval_suite.mjs'
+]);
 
 export function isAutoUpdateDisabled(env = process.env) {
   const v = String(env.XZY_NO_AUTO_UPDATE || '').trim().toLowerCase();
@@ -56,9 +78,17 @@ function readJsonSafe(fp) {
 
 function writeJsonAtomic(fp, data) {
   fs.mkdirSync(path.dirname(fp), { recursive: true });
-  const tmp = `${fp}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmp, fp);
+  const tmp = `${fp}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+  let renamed = false;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tmp, fp);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try { fs.unlinkSync(tmp); } catch {}
+    }
+  }
 }
 
 export function compareSemver(remoteVer, localVer) {
@@ -75,7 +105,7 @@ export function compareSemver(remoteVer, localVer) {
 }
 
 export function isProtectedRelPath(relPath) {
-  const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
   if (!norm) return true;
   if (norm === 'data' || norm.startsWith('data/')) return true;
   if (norm === '.git' || norm.startsWith('.git/')) return true;
@@ -91,26 +121,44 @@ export function tryAcquireUpdateLock(lockDir, ttlMs = AUTO_UPDATE_LOCK_TTL_MS) {
   const lockFile = path.join(dir, 'auto_update.lock');
   fs.mkdirSync(dir, { recursive: true });
   for (let attempt = 0; attempt < 2; attempt++) {
+    const ownerToken = crypto.randomBytes(12).toString('hex');
     try {
       const fd = fs.openSync(lockFile, 'wx');
-      fs.writeSync(fd, `${process.pid} ${Date.now()}\n`);
-      fs.closeSync(fd);
+      try {
+        fs.writeSync(fd, `${process.pid} ${Date.now()} ${ownerToken}\n`);
+      } finally {
+        fs.closeSync(fd);
+      }
       let released = false;
       return {
         ok: true,
         lockFile,
+        ownerToken,
         release() {
           if (released) return;
           released = true;
-          try { fs.unlinkSync(lockFile); } catch {}
+          try {
+            const st = fs.lstatSync(lockFile);
+            if (st.isSymbolicLink() || !st.isFile()) return;
+            const content = fs.readFileSync(lockFile, 'utf8').trim();
+            if (!content.endsWith(ownerToken)) return;
+            const tomb = `${lockFile}.rel.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+            fs.renameSync(lockFile, tomb);
+            try { fs.unlinkSync(tomb); } catch {}
+          } catch {}
         }
       };
     } catch (err) {
       if (err && err.code === 'EEXIST') {
         try {
-          const st = fs.statSync(lockFile);
-          if (Date.now() - st.mtimeMs > ttlMs) {
-            fs.unlinkSync(lockFile);
+          const st = fs.lstatSync(lockFile);
+          if (st.isFile() && !st.isSymbolicLink() && Date.now() - st.mtimeMs > ttlMs) {
+            const pid=Number(fs.readFileSync(lockFile,'utf8').split(/\s+/)[0]);
+            if (processAlive(pid)) return {ok:false,lockFile,release(){}};
+
+            const tomb = `${lockFile}.stale.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+            fs.renameSync(lockFile, tomb);
+            try { fs.unlinkSync(tomb); } catch {}
             continue;
           }
         } catch {
@@ -146,11 +194,11 @@ function stripTopLevelDir(rawPath) {
 
 function assertSafeRelPath(rel) {
   const norm = String(rel || '').replace(/\\/g, '/');
-  if (!norm || norm.startsWith('/') || /^[a-zA-Z]:/.test(norm)) {
+  if (!norm || norm.startsWith('/') || /^[a-zA-Z]:/.test(norm) || /[\u0000-\u001f\u007f]/.test(norm)) {
     throw new Error(`非法归档路径: ${rel}`);
   }
   const parts = norm.split('/');
-  if (parts.some(p => p === '..' || p === '' || p === '.')) {
+  if (parts.some(p => p === '..' || p === '' || p === '.' || /[. ]$/.test(p) || WIN_RESERVED_NAME_RE.test(p))) {
     throw new Error(`归档包含越界或异常路径: ${rel}`);
   }
   return parts.join('/');
@@ -185,6 +233,9 @@ export function parseTarBuffer(tarBuf) {
     offset = dataStart + Math.ceil(size / 512) * 512;
 
     if (typeFlag === 'L') {
+      if (content.length > MAX_LONG_NAME_BYTES) {
+        throw new Error('归档长文件名超过安全上限');
+      }
       pendingLongName = readCString(content, 0, content.length);
       continue;
     }
@@ -208,6 +259,10 @@ export function parseTarBuffer(tarBuf) {
     if (!stripped) continue;
     const safeRel = assertSafeRelPath(stripped);
     if (isProtectedRelPath(safeRel)) continue;
+    if (files.size >= MAX_ARCHIVE_ENTRIES && !files.has(safeRel)) {
+      throw new Error('更新包文件数量超过安全上限');
+    }
+    if (files.has(safeRel))throw new Error('更新包包含重复路径');
     files.set(safeRel, content);
   }
   return files;
@@ -230,32 +285,17 @@ export function validateExtractedTree(filesMap) {
   if (!html || html.length < 500 || !/<!doctype html/i.test(html.toString('utf8'))) {
     throw new Error('index.html 内容校验失败');
   }
-  return true;
-}
-
-function replaceFileAtomic(dest, buf) {
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
-  const tmp = `${dest}.new.${process.pid}`;
-  fs.writeFileSync(tmp, buf);
-  try {
-    fs.renameSync(tmp, dest);
-  } catch (err) {
-    if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES') && fs.existsSync(dest)) {
-      const old = `${dest}.old.${Date.now()}`;
-      try {
-        fs.renameSync(dest, old);
-        fs.renameSync(tmp, dest);
-        try { fs.unlinkSync(old); } catch {}
-        return;
-      } catch (innerErr) {
-        try { if (fs.existsSync(old) && !fs.existsSync(dest)) fs.renameSync(old, dest); } catch {}
-        try { fs.unlinkSync(tmp); } catch {}
-        throw innerErr;
-      }
-    }
-    try { fs.unlinkSync(tmp); } catch {}
-    throw err;
+  const manifest=JSON.parse(filesMap.get('version.json').toString('utf8'));
+  if(!/^\d+\.\d+\.\d+$/.test(manifest.version||'')||!manifest.files) throw new Error('缺少可校验的发布清单');
+  for(const file of REQUIRED_FILES){
+    if(file==='version.json') continue;
+    const content=filesMap.get(file);
+    if(!content?.length || manifest.files[file]!==sourceHash(file,content)) throw new Error('更新文件与版本清单不一致: '+file);
   }
+  for (const [file,pin] of Object.entries(manifest.files)) {
+    if (!filesMap.has(file)||sourceHash(file,filesMap.get(file))!==pin)throw new Error('更新文件缺少或校验失败: '+file);
+  }
+  return manifest;
 }
 
 export function cleanupOldTempFiles(rootDir = DEFAULT_WEB_ROOT) {
@@ -270,9 +310,7 @@ export function cleanupOldTempFiles(rootDir = DEFAULT_WEB_ROOT) {
       if (ent.isDirectory()) {
         if (ent.name === '.git' || ent.name === 'node_modules' || ent.name === 'data') continue;
         stack.push(full);
-      } else if (/\.old\.\d+$/.test(ent.name)) {
-        try { fs.unlinkSync(full); } catch {}
-      } else if (/\.new\.\d+$/.test(ent.name)) {
+      } else if (/\.new\.\d+(?:\.[a-f0-9]+)?$/.test(ent.name)) {
         try {
           const st = fs.statSync(full);
           if (now - st.mtimeMs > 10 * 60 * 1000) fs.unlinkSync(full);
@@ -282,38 +320,148 @@ export function cleanupOldTempFiles(rootDir = DEFAULT_WEB_ROOT) {
   }
 }
 
-export function applyArchiveToRoot(targzBuffer, targetRoot, meta = {}) {
-  const tarBuf = zlib.gunzipSync(targzBuffer, { maxOutputLength: 128 * 1024 * 1024 });
-  const files = parseTarBuffer(tarBuf);
-  validateExtractedTree(files);
-
-  let written = 0;
-  for (const [rel, buf] of files.entries()) {
-    if (isProtectedRelPath(rel)) continue;
-    const dest = path.resolve(targetRoot, rel);
-    const rootResolved = path.resolve(targetRoot) + path.sep;
-    if (!dest.startsWith(rootResolved)) {
-      throw new Error(`拒绝写入目标目录之外: ${rel}`);
-    }
-    replaceFileAtomic(dest, buf);
-    written++;
-  }
-
-  let version = meta.version || null;
-  if (!version && files.has('version.json')) {
+function assertNoSymlinkChain(rootResolved, rel) {
+  const parts = rel.split('/');
+  let cur = rootResolved;
+  for (const part of parts) {
+    cur = path.join(cur, part);
     try {
-      version = JSON.parse(files.get('version.json').toString('utf8')).version || null;
-    } catch {}
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        throw new Error(`拒绝覆盖符号链接路径: ${rel}`);
+      }
+    } catch (err) {
+      if (err?.code === 'ENOENT') break;
+      throw err;
+    }
   }
-  const { installedFile } = getPaths(targetRoot);
-  writeJsonAtomic(installedFile, {
-    sha: meta.sha || null,
-    version: version || '1.0.0',
-    message: meta.message || '',
-    updatedAt: new Date().toISOString()
-  });
-  return { written, version: version || '1.0.0', sha: meta.sha || null };
 }
+
+// The journal and its backups are retained until the whole transaction, including
+// installed_version.json, has been verified. Never discard a failed restore.
+const bytesHash = buf => crypto.createHash('sha256').update(buf).digest('hex');
+export function sourceHash(rel,buf) {
+  const normalized=/\.(?:m?js|cjs|html|json|css|py|md|cmd)$/.test(rel) ?
+    Buffer.from(buf.toString('utf8').replace(/\r\n/g,'\n'),'utf8') : buf;
+  return bytesHash(normalized);
+}
+const journalPath=root=>path.join(root,'data','install-journal.json');
+function fileHash(file){
+  try{
+    const st=fs.lstatSync(file);
+    if(!st.isFile()||st.isSymbolicLink()) throw new Error('更新目标必须是普通文件');
+    return bytesHash(fs.readFileSync(file));
+  } catch(err){if(err.code==='ENOENT')return null;throw err;}
+}
+
+function resolveEntry(root,entry,tx){
+  if(!/^[a-f0-9]{32}$/.test(tx))throw new Error('更新记录不完整');
+  const rel=entry.rel==='data/installed_version.json'?entry.rel:assertSafeRelPath(entry.rel);
+  if(rel!=='data/installed_version.json' && isProtectedRelPath(rel))throw new Error('更新记录指向受保护目录');
+  assertNoSymlinkChain(root,rel);
+  const dest=path.resolve(root,rel);
+  const relative=path.relative(root,dest);
+  if(!relative || relative.startsWith('..') || path.isAbsolute(relative))throw new Error('无效更新目标');
+  return {dest,backup:dest+'.bak.'+tx};
+}
+
+function finishJournal(root,journal) {
+  const items=journal.entries.map(e=>({...e,...resolveEntry(root,e,journal.tx)}));
+  if(journal.phase!=='committed'){
+    let first;
+    for (const item of [...items].reverse()) {
+      try {
+        const current=fileHash(item.dest);
+        if(current===item.old)continue;
+        if(current!==item.next)throw new Error('文件在更新期间另有修改');
+        if(item.old===null) fs.rmSync(item.dest,{force:true});
+        else {
+          if(fileHash(item.backup)!==item.old)throw new Error('更新备份不完整');
+          fs.renameSync(item.backup,item.dest);
+        }
+        if(fileHash(item.dest)!==item.old)throw new Error('回退校验失败');
+      } catch(err){ first ||= err; }
+    }
+    if(first)throw new Error('还原尚未完成，备份已保留。请关闭占用文件后重试',{cause:first});
+  }
+  for(const item of items) {
+    const expected=journal.phase==='committed'?item.next:item.old;
+    if(fileHash(item.dest)!==expected)throw new Error('安装结果发生变化，保留现场');
+  }
+  for(const item of items)fs.rmSync(item.backup,{force:true});
+  fs.unlinkSync(journalPath(root));
+}
+
+function recoverLocked(root){
+  const file=journalPath(root);
+  if(!fs.existsSync(file))return false;
+  const state=JSON.parse(fs.readFileSync(file,'utf8'));
+  if(!Array.isArray(state.entries)||!['writing','committed'].includes(state.phase))throw new Error('安装清单不完整');
+  finishJournal(root,state);
+  return true;
+}
+export function recoverPendingInstall(rootDir=DEFAULT_WEB_ROOT) {
+  const root=path.resolve(rootDir);
+  if(!fs.existsSync(journalPath(root)))return false;
+  return withStoreLock(path.join(root,'data'),'install',()=>recoverLocked(root));
+}
+
+export function applyArchiveToRoot(targzBuffer,targetRoot,meta={}) {
+  const files=parseTarBuffer(zlib.gunzipSync(targzBuffer,{maxOutputLength:128*1024*1024}));
+  const manifest=validateExtractedTree(files);
+  if(meta.version && meta.version!==manifest.version)throw new Error('下载版本与检查结果不一致');
+  if(meta.manifestHash && bytesHash(Buffer.from(JSON.stringify(manifest)))!==meta.manifestHash)throw new Error('下载清单与检查结果不一致');
+  const root=path.resolve(targetRoot);
+  return withStoreLock(path.join(root,'data'),'install',()=>{
+    recoverLocked(root);
+    const prev=readJsonSafe(getPaths(root).versionFile);
+    if(prev?.version && compareSemver(manifest.version,prev.version)<0)throw new Error('不自动覆盖较新的本地版本');
+    const tx=crypto.randomBytes(16).toString('hex');
+    const entries=[];
+    const payloads=new Map();
+    // Only release files are updated. Unknown local files and runtime data survive.
+    for(const [rel,buf] of files) {
+      if(isProtectedRelPath(rel) || (rel!=='version.json' && !Object.hasOwn(manifest.files,rel)))continue;
+      const {dest}=resolveEntry(root,{rel},tx);
+      const old=fileHash(dest);
+      const next=bytesHash(buf);
+      if(old===next)continue;
+      entries.push({rel,old,next});
+      payloads.set(rel,buf);
+    }
+    // Stage new dependencies before code which imports them. Keep a standalone
+    // recovery entry available until the final manifest is committed.
+    const order=x=>x.rel==='version.json'?5:x.rel==='server/store_io.mjs'?0:
+      x.rel==='server/auto_update.mjs'?1:x.old===null?2:/\/(mcp|report)_server\.mjs$/.test(x.rel)?4:3;
+    entries.sort((a,b)=>order(a)-order(b));
+    const version=manifest.version;
+    const info=Buffer.from(JSON.stringify({sha:meta.sha||null,version,message:meta.message||'',updatedAt:new Date().toISOString()},null,2));
+    const control='data/installed_version.json';
+    entries.push({rel:control,old:fileHash(getPaths(root).installedFile),next:bytesHash(info)});
+    payloads.set(control,info);
+    const journal={phase:'writing',tx,entries};
+    atomicFile(journalPath(root),JSON.stringify(journal));
+    try {
+      for(const entry of entries) {
+        const {dest,backup}=resolveEntry(root,entry,tx);
+        if(fileHash(dest)!==entry.old)throw new Error('文件在更新期间改变');
+        if(entry.old!==null){
+          fs.copyFileSync(dest,backup,fs.constants.COPYFILE_EXCL);
+          if(fileHash(backup)!==entry.old)throw new Error('无法验证备份');
+        }
+        atomicFile(dest,payloads.get(entry.rel));
+        if(fileHash(dest)!==entry.next)throw new Error('无法验证已安装文件');
+      }
+      atomicFile(journalPath(root),JSON.stringify({...journal,phase:'committed'}));
+    } catch(err){
+      recoverLocked(root);
+      throw err;
+    }
+    finishJournal(root,{...journal,phase:'committed'});
+    return {written:entries.length-1,version,sha:meta.sha||null};
+  });
+}
+
 
 function findGitExecutable() {
   const candidates = process.platform === 'win32'
@@ -374,6 +522,9 @@ async function fetchBufferWithTimeout(url, timeoutMs = 60000) {
       redirect: 'follow'
     });
     if (!res.ok) throw new Error(`下载更新包失败: HTTP ${res.status}`);
+    if (String(url).startsWith('https://') && res.url && !String(res.url).startsWith('https://')) {
+      throw new Error('更新包下载拒绝非加密重定向');
+    }
     const cl = Number(res.headers.get('content-length') || 0);
     if (cl > MAX_ARCHIVE_BYTES) throw new Error('更新包超过体积上限');
     const ab = await res.arrayBuffer();
@@ -388,22 +539,24 @@ export async function checkForUpdate(opts = {}) {
   const rootDir = opts.rootDir || DEFAULT_WEB_ROOT;
   const repo = String(opts.repo || process.env.XZY_UPDATE_REPO || DEFAULT_UPDATE_REPO).trim();
   const branch = String(opts.branch || process.env.XZY_UPDATE_BRANCH || DEFAULT_UPDATE_BRANCH).trim();
+  assertValidRepoBranch(repo, branch);
   const apiBase = String(opts.apiBase || 'https://api.github.com').replace(/\/+$/, '');
   const rawBase = String(opts.rawBase || 'https://raw.githubusercontent.com').replace(/\/+$/, '');
   const allowCache = opts.allowCache !== false;
 
   const { cacheFile, installedFile, versionFile } = getPaths(rootDir);
-  const cached = readJsonSafe(cacheFile);
+  const found = readJsonSafe(cacheFile);
+  const cached=found?.repo===repo && found?.branch===branch ? found : null;
   const now = Date.now();
-  if (allowCache && cached && typeof cached.checkedAt === 'number' && now - cached.checkedAt < UPDATE_CHECK_TTL_MS) {
-    return { ...cached, fromCache: true };
-  }
-
   const localVerObj = readJsonSafe(versionFile) || {};
   const localVersion = String(localVerObj.version || '1.0.0');
   const installed = readJsonSafe(installedFile) || {};
   const git = getGitInfo(rootDir);
   const localSha = git.sha || installed.sha || null;
+  if(allowCache && cached && cached.localVersion===localVersion && cached.localSha===localSha &&
+     typeof cached.checkedAt==='number' && now>=cached.checkedAt && now-cached.checkedAt<UPDATE_CHECK_TTL_MS) {
+    return {...cached,fromCache:true};
+  }
 
   try {
     const headers = {};
@@ -424,13 +577,16 @@ export async function checkForUpdate(opts = {}) {
       etag = resp.headers.get('etag') || null;
     }
 
-    let remoteVersion = cached?.remoteVersion || localVersion;
+    if(!/^[a-f0-9]{40}$/i.test(remoteSha||''))throw new Error('缺少有效的远端提交');
+    let remoteVersion=cached?.remoteVersion||null;
+    let manifestHash=cached?.manifestHash||null;
     if (!resp.notModified) {
       let gotVersion = false;
       try {
         const vr = await fetchJsonWithTimeout(`${rawBase}/${repo}/${remoteSha}/version.json`, {}, 6000);
         if (vr.data?.version) {
           remoteVersion = String(vr.data.version);
+          manifestHash=bytesHash(Buffer.from(JSON.stringify(vr.data)));
           gotVersion = true;
         }
       } catch {}
@@ -440,38 +596,22 @@ export async function checkForUpdate(opts = {}) {
           const cr = await fetchJsonWithTimeout(`${apiBase}/repos/${repo}/contents/version.json?ref=${remoteSha}`, {}, 6000);
           if (cr.data?.content) {
             const parsed = JSON.parse(Buffer.from(cr.data.content, 'base64').toString('utf8'));
-            if (parsed?.version) remoteVersion = String(parsed.version);
+            if (parsed?.version) {
+              remoteVersion=String(parsed.version);
+              manifestHash=bytesHash(Buffer.from(JSON.stringify(parsed)));
+              gotVersion=true;
+            }
           }
         } catch {}
       }
+      if (!gotVersion) throw new Error('无法核对远端发布清单');
     }
 
     let upToDate = false;
     let hasUpdate = false;
-    if (localSha) {
-      upToDate = remoteSha === localSha;
-      hasUpdate = !upToDate;
-    } else if (!git.hasGitDir) {
-      // 首次从 ZIP 解压运行且无本地 SHA 记录：版本相同则记下基线，避免白下载一次
-      if (compareSemver(remoteVersion, localVersion) <= 0) {
-        writeJsonAtomic(installedFile, {
-          sha: remoteSha,
-          version: localVersion,
-          message: remoteMessage,
-          updatedAt: new Date().toISOString(),
-          baseline: true
-        });
-        upToDate = true;
-        hasUpdate = false;
-      } else {
-        upToDate = false;
-        hasUpdate = true;
-      }
-    } else {
-      upToDate = compareSemver(remoteVersion, localVersion) <= 0;
-      hasUpdate = !upToDate;
-    }
-
+    const direction=compareSemver(remoteVersion,localVersion);
+    upToDate=direction<0 || (localSha ? remoteSha===localSha : direction===0);
+    hasUpdate=!upToDate;
     const result = {
       ok: true,
       repo,
@@ -480,7 +620,7 @@ export async function checkForUpdate(opts = {}) {
       etag,
       localVersion,
       remoteVersion,
-      localSha: localSha || (upToDate ? remoteSha : null),
+      localSha, manifestHash,
       remoteSha,
       remoteMessage,
       hasUpdate,
@@ -506,16 +646,18 @@ export async function performUpdate(opts = {}) {
   const rootDir = opts.rootDir || DEFAULT_WEB_ROOT;
   const repo = String(opts.repo || process.env.XZY_UPDATE_REPO || DEFAULT_UPDATE_REPO).trim();
   const branch = String(opts.branch || process.env.XZY_UPDATE_BRANCH || DEFAULT_UPDATE_BRANCH).trim();
+  assertValidRepoBranch(repo, branch);
   const codeloadBase = String(opts.codeloadBase || 'https://codeload.github.com').replace(/\/+$/, '');
   const { dataDir, cacheFile, statusFile } = getPaths(rootDir);
 
-  cleanupOldTempFiles(rootDir);
   const lock = tryAcquireUpdateLock(dataDir, AUTO_UPDATE_LOCK_TTL_MS);
   if (!lock.ok) {
     return { ok: false, status: 'locked', message: '已有更新任务正在进行中' };
   }
 
   try {
+    recoverPendingInstall(rootDir);
+    cleanupOldTempFiles(rootDir);
     const check = await checkForUpdate({ ...opts, rootDir, repo, branch, allowCache: opts.allowCache === true });
     if (!check.ok) {
       const fail = { ok: false, status: 'check_failed', error: check.error, at: new Date().toISOString() };
@@ -558,8 +700,16 @@ export async function performUpdate(opts = {}) {
       }
       try {
         execFileSync(git.gitBin, ['-C', rootDir, 'fetch', 'origin', branch], { stdio: 'ignore', timeout: 45000 });
-        execFileSync(git.gitBin, ['-C', rootDir, 'pull', '--ff-only', 'origin', branch], { stdio: 'ignore', timeout: 45000 });
+        const pinned=check.remoteSha;
+        const blobs=new Map(REQUIRED_FILES.map(name=>[name,execFileSync(git.gitBin,['-C',rootDir,'show',pinned+':'+name],
+          {stdio:['ignore','pipe','ignore'],timeout:10000,maxBuffer:16*1024*1024})]));
+        const manifest=validateExtractedTree(blobs);
+        const fresh=getGitInfo(rootDir);
+        if (manifest.version!==check.remoteVersion || compareSemver(manifest.version,check.localVersion)<0 ||
+            fresh.sha!==check.localSha || fresh.dirty || (check.manifestHash && bytesHash(Buffer.from(JSON.stringify(manifest)))!==check.manifestHash)) throw new Error('更新目标发生变化');
+        execFileSync(git.gitBin,['-C',rootDir,'merge','--ff-only',pinned],{stdio:'ignore',timeout:45000});
         const newSha = execFileSync(git.gitBin, ['-C', rootDir, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+        if(newSha!==pinned)throw new Error('更新后提交未对齐');
         const verObj = readJsonSafe(getPaths(rootDir).versionFile) || {};
         try { fs.unlinkSync(cacheFile); } catch {}
         const done = {
@@ -586,10 +736,10 @@ export async function performUpdate(opts = {}) {
     }
 
     // ZIP 解压用户：拉取 GitHub tarball 并做完整性校验与原子热替换
-    const archiveUrl = `${codeloadBase}/${repo}/tar.gz/refs/heads/${branch}`;
+    const archiveUrl = `${codeloadBase}/${repo}/tar.gz/${check.remoteSha}`;
     const buf = await fetchBufferWithTimeout(archiveUrl, 60000);
     const applied = applyArchiveToRoot(buf, rootDir, {
-      sha: check.remoteSha,
+      sha: check.remoteSha, manifestHash:check.manifestHash,
       version: check.remoteVersion,
       message: check.remoteMessage
     });
@@ -653,7 +803,10 @@ export function scheduleBackgroundAutoUpdate(opts = {}) {
   } catch {}
 
   const cached = readJsonSafe(cacheFile);
-  if (cached && typeof cached.checkedAt === 'number' && Date.now() - cached.checkedAt < UPDATE_CHECK_TTL_MS && cached.upToDate) {
+  if (cached?.repo===(opts.repo||process.env.XZY_UPDATE_REPO||DEFAULT_UPDATE_REPO) &&
+      cached.branch===(opts.branch||process.env.XZY_UPDATE_BRANCH||DEFAULT_UPDATE_BRANCH) &&
+      cached.localVersion===readJsonSafe(getPaths(rootDir).versionFile)?.version &&
+      typeof cached.checkedAt==='number' && Date.now()>=cached.checkedAt && Date.now()-cached.checkedAt<UPDATE_CHECK_TTL_MS && cached.upToDate) {
     return false;
   }
 
@@ -674,6 +827,10 @@ export function scheduleBackgroundAutoUpdate(opts = {}) {
 
 async function runCli() {
   const args = process.argv.slice(2);
+  if (args.includes('--recover')) {
+    console.log(recoverPendingInstall()?'已恢复上次安装':'没有待恢复的安装');
+    return;
+  }
   const isBg = args.includes('--bg-sync');
   const isCheck = args.includes('--check');
   const isJson = args.includes('--json');
